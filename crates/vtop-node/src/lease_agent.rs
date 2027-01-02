@@ -269,6 +269,11 @@ pub trait LeasePublisher: Send + Sync {
     fn observe_term(&self, fencing_epoch: u64, term: LeaseTerm);
 }
 
+/// Whether the others may discard records by this node's history, by where its own log
+/// ends and that history: see [`QuorumProbe::probe_within`].
+pub type MayCut<'a> =
+    &'a (dyn Fn(u64, &[vtop_broker::fencing_epochs::EpochStart]) -> bool + Send + Sync);
+
 /// Asks the replica set where its disks actually are.
 ///
 /// Behind a trait because the real implementation makes N concurrent RPCs, and
@@ -287,13 +292,20 @@ pub trait QuorumProbe: Send + Sync {
     /// answered by then is absent, and the ones that did still count. A
     /// promotion runs inside the agent's round, and one blackholed follower
     /// must not cost the answers of the rest - with a 3-replica set the
-    /// candidate and one follower ARE the quorum (review of #566).
+    /// candidate and one follower ARE the quorum (review of #566). Without a
+    /// `budget` it takes as long as it takes.
+    ///
+    /// The fence carries this node's epoch history, by which the others discard what
+    /// this node shows to be replaced. `may_cut` is asked first, once this node's own
+    /// log stands still. If it says no, the fence carries no history and nobody
+    /// discards anything. The answers are judged by the history in either case.
     async fn probe_within(
         &self,
         fencing_epoch: u64,
-        budget: Duration,
+        budget: Option<Duration>,
+        may_cut: MayCut<'_>,
     ) -> Vec<crate::promotion::ReplicaProbe> {
-        let _ = budget;
+        let _ = (budget, may_cut);
         self.probe(fencing_epoch).await
     }
     /// The epoch histories the last probe brought back from a fence at
@@ -781,15 +793,16 @@ impl ReplicaPlaneProbe {
 #[async_trait::async_trait]
 impl QuorumProbe for ReplicaPlaneProbe {
     async fn probe(&self, fencing_epoch: u64) -> Vec<crate::promotion::ReplicaProbe> {
-        self.probe_bounded(fencing_epoch, None).await
+        self.probe_bounded(fencing_epoch, None, &|_, _| true).await
     }
 
     async fn probe_within(
         &self,
         fencing_epoch: u64,
-        budget: Duration,
+        budget: Option<Duration>,
+        may_cut: MayCut<'_>,
     ) -> Vec<crate::promotion::ReplicaProbe> {
-        self.probe_bounded(fencing_epoch, Some(budget)).await
+        self.probe_bounded(fencing_epoch, budget, may_cut).await
     }
 
     fn replication_factor(&self) -> usize {
@@ -1077,6 +1090,7 @@ impl ReplicaPlaneProbe {
         &self,
         fencing_epoch: u64,
         budget: Option<Duration>,
+        may_cut: MayCut<'_>,
     ) -> Vec<crate::promotion::ReplicaProbe> {
         // THE LOCAL LOG IS STOPPED BEFORE IT IS COUNTED (review, #410).
         // Every remote vote below is read from a log its fence has just
@@ -1119,7 +1133,7 @@ impl ReplicaPlaneProbe {
         // can reconcile against it while it is stopped. Empty when this node
         // cannot vouch for its own history, in which case no replica truncates
         // anything — the honest outcome, since there is nothing to reconcile
-        // against.
+        // against. Not sent if it `may_cut` nobody, with the same outcome.
         let mut candidate_lineage = self.view.epoch_starts();
         // The history names the new epoch at the candidate's tail (#640,
         // #648 review). A follower view adopted it in `fence_for_probe`; a
@@ -1160,8 +1174,13 @@ impl ReplicaPlaneProbe {
             },
             holds: own_holds,
         }];
+        // A log that did not stop says nothing for certain, so it makes nobody
+        // discard anything either.
+        let may_cut =
+            local_committed_offset.is_some_and(|log_end| may_cut(log_end, &candidate_lineage));
         let leader_epoch_starts: Vec<vtop_protocol::ReplicaEpochStart> = candidate_lineage
             .iter()
+            .filter(|_| may_cut)
             .map(|entry| vtop_protocol::ReplicaEpochStart {
                 epoch: entry.epoch,
                 start_offset: entry.start_offset,
@@ -2510,8 +2529,8 @@ struct Promoter {
     behind: Vec<Behind>,
     /// Whether their answers were left out of the count for it.
     behind_left_out: bool,
-    /// What the range's leaders reported that the replicas confirmed, read with the
-    /// floor, and how this node compares: see [`recorded`].
+    /// What the range's leaders reported that the replicas confirmed, read before the
+    /// fence, and how this node compares: see [`recorded`].
     recorded: recorded::Recorded,
     /// Where the range's live promotion attestation is read (#636); `None`
     /// reads as no attestation, so no Unknown answer is ever counted.
@@ -2634,7 +2653,7 @@ impl Promoter {
         if self.replica_set_mismatch().is_some() {
             return Prospect::Unknown;
         }
-        let answers = self.ask_replicas(&probe, refused).await;
+        let (answers, _) = self.ask_replicas(&probe, refused).await;
         let answers = self.weigh(&probe, &answers, self.empty_replicas_foreseen());
         let verdict = crate::promotion::establish(
             &answers,
@@ -2800,9 +2819,9 @@ impl Promoter {
         self.probe.as_ref()?.waits_for_missing_records()
     }
 
-    /// Whether an operator's attestation names this node, for [`Self::expose`]. `None`
-    /// if nobody answered. Within the time that [`Self::ask_replicas`] has, which it is
-    /// asked beside.
+    /// Whether an operator's attestation that can be used names this node, for
+    /// [`Self::expose`]. `None` if nobody answered. Within the time that
+    /// [`Self::ask_replicas`] has, which it is asked beside.
     async fn is_named(&self) -> Option<bool> {
         self.lease_view.as_ref()?;
         let read = self.read_live_attestation();
@@ -2811,7 +2830,10 @@ impl Promoter {
             None => read.await,
         }
         .ok()?;
-        Some(live.is_some_and(|live| live.replica_node_uuid == self.node_uuid))
+        let names = |live: vtop_meta::PromotionAttestation| {
+            live.replica_node_uuid == self.node_uuid && self.covers_the_mark(&live)
+        };
+        Some(live.is_some_and(names))
     }
 
     /// Serve at `fencing_epoch`, whose promotion metadata has recorded.
@@ -2837,19 +2859,49 @@ impl Promoter {
     /// other half is the report's. Cancelling the whole probe at the round's
     /// end threw away a quorum the candidate and one healthy follower had
     /// already formed (review of #566).
+    ///
+    /// Nobody discards a record for a node that what was recorded speaks against
+    /// ([`Self::may_cut_others`]). `true` beside the answers if so: then this node has
+    /// to ask once more before it leads ([`Self::ask_as_leader`]).
     async fn ask_replicas(
         &self,
         probe: &Arc<dyn QuorumProbe>,
         fencing_epoch: u64,
+    ) -> (Vec<crate::promotion::ReplicaProbe>, bool) {
+        let cuts_nobody = std::sync::atomic::AtomicBool::new(false);
+        let may_cut = |log_end: u64, history: &[vtop_broker::fencing_epochs::EpochStart]| {
+            let may_cut = self.may_cut_others(fencing_epoch, log_end, history);
+            cuts_nobody.store(!may_cut, std::sync::atomic::Ordering::SeqCst);
+            may_cut
+        };
+        let answers = self.ask_within_round(probe, fencing_epoch, &may_cut).await;
+        (answers, cuts_nobody.into_inner())
+    }
+
+    /// The same for a node that leads by the answers it has: a majority that agrees
+    /// with it, or an operator's word. Now the others get its history, and discard what
+    /// it replaces. They need it also to file what this leader sends them (#640).
+    async fn ask_as_leader(
+        &mut self,
+        probe: &Arc<dyn QuorumProbe>,
+        fencing_epoch: u64,
     ) -> Vec<crate::promotion::ReplicaProbe> {
-        match self.round.remaining() {
-            Some(left) => {
-                self.within_round(probe.probe_within(fencing_epoch, left / 2))
-                    .await
-            }
-            None => Some(probe.probe(fencing_epoch).await),
-        }
-        .unwrap_or_default()
+        let answers = self
+            .ask_within_round(probe, fencing_epoch, &|_, _| true)
+            .await;
+        self.weigh(probe, &answers, self.empty_replicas())
+    }
+
+    async fn ask_within_round(
+        &self,
+        probe: &Arc<dyn QuorumProbe>,
+        fencing_epoch: u64,
+        may_cut: MayCut<'_>,
+    ) -> Vec<crate::promotion::ReplicaProbe> {
+        let budget = self.round.remaining().map(|left| left / 2);
+        self.within_round(probe.probe_within(fencing_epoch, budget, may_cut))
+            .await
+            .unwrap_or_default()
     }
 
     /// The older epochs that may have written a record this node does not hold,
@@ -3209,7 +3261,10 @@ impl Promoter {
         self.behind_left_out = false;
         if self.floor.is_some() {
             self.confirmed = None;
-            self.recorded = Default::default();
+            // Nobody can add to it since this node holds the epoch.
+            if !self.recorded.is_of(fencing_epoch) {
+                self.recorded = Default::default();
+            }
         }
         // A report sent for THIS epoch whose answer never came may have been
         // recorded. Probing afresh and reporting again would be refused once
@@ -3300,8 +3355,11 @@ impl Promoter {
             // form would make single-replica deployments unleadable.
             None => None,
             Some(probe) => {
+                if !self.reads_what_is_recorded(fencing_epoch).await {
+                    return false;
+                }
                 // At the same time, so that the promotion does not wait for both.
-                let (answers, is_named) =
+                let ((answers, mut cuts_nobody), is_named) =
                     tokio::join!(self.ask_replicas(&probe, fencing_epoch), self.is_named());
                 // Also at an epoch that nobody has checked ([`Self::read_attestation`]):
                 // no answer counts for more by this, and the promotion uses the
@@ -3334,8 +3392,6 @@ impl Promoter {
                         Ok(floor) => {
                             self.set_history = source.set_history(fencing_epoch);
                             self.confirmed = source.confirmed(fencing_epoch);
-                            let positions = source.positions(fencing_epoch);
-                            self.recorded = recorded::Recorded::read_for(fencing_epoch, positions);
                             // What a majority confirmed binds like a boundary that
                             // was published, and it is newer.
                             self.published_floor = floor.max(self.recorded.mark());
@@ -3346,9 +3402,9 @@ impl Promoter {
                                 range = %self.range_uuid,
                                 fencing_epoch,
                                 %error,
-                                "refusing promotion this round: the published watermark, or what \
-                                 the replicas confirmed, could not be read from metadata, so the \
-                                 boundary cannot be held to it (#449)"
+                                "refusing promotion this round: the published watermark could \
+                                 not be read from metadata, so the boundary cannot be held to it \
+                                 (#449)"
                             );
                             self.cut_short = Some(fencing_epoch);
                             self.quorum_miss = true;
@@ -3363,6 +3419,21 @@ impl Promoter {
                     self.node_uuid,
                     self.published_floor,
                 );
+                // Everybody agrees with this node, as far as they were asked. Only now
+                // they get its history. Nobody was added since, so nothing else has
+                // changed but who answers.
+                let leads = matches!(verdict, crate::promotion::Promotion::Established { .. })
+                    && self.objection_to(&verdict).is_none();
+                if leads && cuts_nobody {
+                    cuts_nobody = false;
+                    probes = self.ask_as_leader(&probe, fencing_epoch).await;
+                    verdict = crate::promotion::establish(
+                        &probes,
+                        probe.replication_factor(),
+                        self.node_uuid,
+                        self.published_floor,
+                    );
+                }
                 // THE OPERATOR'S OVERRIDE (#636), and nothing else, counts
                 // an Unknown answer - and only for the replica a live
                 // attestation names. Read only when lineage is all that is
@@ -3393,6 +3464,11 @@ impl Promoter {
                     };
                     if let Attested::Mine(live) = read.that(helps) {
                         objection = None;
+                        // The operator chose this node's log. Until now it has made
+                        // nobody discard what it does not have.
+                        if cuts_nobody {
+                            probes = self.ask_as_leader(&probe, fencing_epoch).await;
+                        }
                         verdict = crate::promotion::establish_under_attestation(
                             &probes,
                             probe.replication_factor(),
@@ -4097,9 +4173,6 @@ struct FloorScan {
     grants: GrantHistory,
     /// What each replica held when it answered one of them (#727).
     confirmed: ConfirmedPositions,
-    /// What the range's leaders reported, read once the chain was. `None` until
-    /// then.
-    positions: Option<Option<RangeReplicaPositionsRecord>>,
     complete: bool,
     /// The round its last page was read in; a completed scan is reused in
     /// that round and the next, no later.
@@ -4141,15 +4214,9 @@ trait FloorSource: Send + Sync {
         None
     }
 
-    /// What the range's leaders reported that its replicas confirmed, as the last
-    /// successful `read` for `fencing_epoch` read it; `None` when nothing was, or no
-    /// such read completed.
-    fn positions(&self, _fencing_epoch: u64) -> Option<RangeReplicaPositionsRecord> {
-        None
-    }
-
-    /// The same, read now: for a range of one, which has no replicas to fence and
-    /// so no chain to read.
+    /// What the range's leaders reported that its replicas confirmed, read now;
+    /// `None` when nothing was. Once this node's own grant is in metadata, no older
+    /// leader can add to it, so it is read before anybody is fenced.
     async fn read_positions(&self) -> Result<Option<RangeReplicaPositionsRecord>, String> {
         Ok(None)
     }
@@ -4225,7 +4292,6 @@ impl FloorSource for AdminFloorSource {
                 set: set.map(SetHistory::new),
                 grants: GrantHistory::new(answered),
                 confirmed: ConfirmedPositions::new(self.node_uuid, set),
-                positions: None,
                 complete: false,
                 completed_in_round: None,
             },
@@ -4336,29 +4402,9 @@ impl FloorSource for AdminFloorSource {
                 }
             }
         }
-        // After the chain, and so after the fence as well: a leader of an older epoch
-        // can report nothing more, and none of this one has.
-        if scan.positions.is_none() {
-            match self.read_positions().await {
-                Ok(positions) => scan.positions = Some(positions),
-                Err(error) => {
-                    keep(scan);
-                    return Err(error);
-                }
-            }
-        }
         let floor = scan.floor;
         keep(scan);
         Ok(floor)
-    }
-
-    fn positions(&self, fencing_epoch: u64) -> Option<RangeReplicaPositionsRecord> {
-        self.scan
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .filter(|scan| scan.complete && scan.for_epoch == fencing_epoch)
-            .and_then(|scan| scan.positions.clone().flatten())
     }
 
     async fn read_positions(&self) -> Result<Option<RangeReplicaPositionsRecord>, String> {
@@ -10151,6 +10197,9 @@ mod tests {
         /// Whether the candidate has a history now, whatever `probes` says it
         /// answered before (#727).
         history: std::sync::atomic::AtomicBool,
+        /// Whether each fence let the others discard records, in order, where the
+        /// probe has a history of its own.
+        cuts: std::sync::Mutex<Vec<bool>>,
     }
 
     #[async_trait::async_trait]
@@ -10231,6 +10280,7 @@ mod tests {
             fenced_at: std::sync::Mutex::new(Vec::new()),
             adopted: std::sync::Mutex::new(Vec::new()),
             history: std::sync::atomic::AtomicBool::new(false),
+            cuts: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -10247,6 +10297,7 @@ mod tests {
             fenced_at: std::sync::Mutex::new(Vec::new()),
             adopted: std::sync::Mutex::new(Vec::new()),
             history: std::sync::atomic::AtomicBool::new(false),
+            cuts: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -10474,10 +10525,11 @@ mod tests {
             async fn probe_within(
                 &self,
                 _fencing_epoch: u64,
-                budget: Duration,
+                budget: Option<Duration>,
+                _may_cut: MayCut<'_>,
             ) -> Vec<crate::promotion::ReplicaProbe> {
-                *self.budget.lock().unwrap() = Some(budget);
-                tokio::time::sleep(budget).await;
+                *self.budget.lock().unwrap() = budget;
+                tokio::time::sleep(budget.unwrap()).await;
                 vec![at(1, Some(10)), at(2, Some(10)), at(3, None)]
             }
             fn histories(&self, _fencing_epoch: u64) -> Vec<FencedHistory> {
@@ -11454,6 +11506,53 @@ mod tests {
             ),
             "{promotion:?}"
         );
+    }
+
+    /// The same two logs, where something recorded speaks against the candidate. It is
+    /// asked once its own log stands still. The replica is stopped and answers, and
+    /// keeps what it holds. So it does not agree, and is not counted. When the candidate
+    /// asks as the leader, the replica is cut as above.
+    #[tokio::test]
+    async fn the_real_probe_cuts_nobody_until_the_candidate_may() {
+        let candidate_dir = tempfile::tempdir().unwrap();
+        let (candidate, candidate_meta) =
+            lineage_replica(candidate_dir.path(), Uuid::from_u128(1), 5);
+        candidate_meta.set(LINEAGE_RIVAL_EPOCH);
+        candidate.adopt_fencing_epoch(LINEAGE_RIVAL_EPOCH);
+        append_lineage_records(&candidate, LINEAGE_RIVAL_EPOCH, 5..8);
+        let follower_dir = tempfile::tempdir().unwrap();
+        let (follower, meta) = lineage_replica(follower_dir.path(), Uuid::from_u128(2), 10);
+        meta.set(LINEAGE_NEW_EPOCH);
+        let view = candidate as Arc<dyn CandidateLocalView>;
+        let (probe, _stop) = one_reachable_follower(view, Arc::clone(&follower)).await;
+
+        for (may, holds, lineage) in [
+            (false, 10, vtop_meta::AnswerLineage::Unknown),
+            (
+                true,
+                5,
+                vtop_meta::AnswerLineage::Reconciled {
+                    truncated_records: 5,
+                },
+            ),
+        ] {
+            let asked = std::sync::Mutex::new(Vec::new());
+            let may_cut = |log_end: u64, history: &[vtop_broker::fencing_epochs::EpochStart]| {
+                let newest = history.iter().rfind(|it| it.start_offset < log_end);
+                let newest = newest.map(|it| (it.epoch, it.start_offset));
+                asked.lock().unwrap().push((log_end, newest));
+                may
+            };
+            let answers = probe.probe_within(LINEAGE_NEW_EPOCH, None, &may_cut).await;
+            let own = (8, Some((LINEAGE_RIVAL_EPOCH, 5)));
+            assert_eq!(*asked.lock().unwrap(), vec![own]);
+            let answer = answers.iter().find(|it| it.node_id == follower.node_id());
+            let answer = answer.expect("replica 2 answers");
+            assert_eq!(answer.local_committed_offset, Some(holds));
+            assert_eq!(answer.lineage, lineage);
+            assert_eq!(follower.next_offset(), holds);
+            assert_eq!(probe.histories(LINEAGE_NEW_EPOCH).len(), 2);
+        }
     }
 
     /// #611: the shape the control above used to have, which is the loss.
@@ -13222,7 +13321,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let probes = probe
-            .probe_within(6, std::time::Duration::from_millis(300))
+            .probe_within(6, Some(std::time::Duration::from_millis(300)), &|_, _| true)
             .await;
         let took = started.elapsed();
         assert!(

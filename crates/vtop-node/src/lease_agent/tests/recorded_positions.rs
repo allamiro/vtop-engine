@@ -12,9 +12,32 @@ const ME: Uuid = MetadataOf::NODE;
 /// The fixed answers, with this node's own history.
 struct WithOwnHistory(Arc<FixedProbe>, Vec<EpochStart>);
 
+impl WithOwnHistory {
+    fn own_end(&self) -> Option<u64> {
+        let probes = self.0.probes.lock().unwrap();
+        let own = probes.iter().find(|probe| probe.node_id == ME)?;
+        own.local_committed_offset
+    }
+}
+
+/// Whether each fence of `probe` since the last time let the others discard records.
+fn cuts(probe: &FixedProbe) -> Vec<bool> {
+    std::mem::take(&mut *probe.cuts.lock().unwrap())
+}
+
 #[async_trait::async_trait]
 impl QuorumProbe for WithOwnHistory {
     async fn probe(&self, fencing_epoch: u64) -> Vec<crate::promotion::ReplicaProbe> {
+        self.0.probe(fencing_epoch).await
+    }
+    async fn probe_within(
+        &self,
+        fencing_epoch: u64,
+        _budget: Option<Duration>,
+        may_cut: MayCut<'_>,
+    ) -> Vec<crate::promotion::ReplicaProbe> {
+        let may_cut = may_cut(self.own_end().unwrap(), &self.1);
+        self.0.cuts.lock().unwrap().push(may_cut);
         self.0.probe(fencing_epoch).await
     }
     fn replication_factor(&self) -> usize {
@@ -30,13 +53,11 @@ impl QuorumProbe for WithOwnHistory {
         self.0.adopt_attested_history(fencing_epoch)
     }
     fn histories(&self, fencing_epoch: u64) -> Vec<FencedHistory> {
-        let probes = self.0.probes.lock().unwrap();
-        let own = probes.iter().find(|probe| probe.node_id == ME);
         vec![FencedHistory {
             node_id: ME,
             fencing_epoch,
             epoch_starts: self.1.clone(),
-            next_offset: own.and_then(|own| own.local_committed_offset).unwrap(),
+            next_offset: self.own_end().unwrap(),
         }]
     }
     async fn known_epochs(
@@ -324,7 +345,9 @@ async fn another_name_at_an_inherited_mark_waits_for_every_replica() {
             at_with(3, 60, vtop_meta::AnswerLineage::Unknown),
         ] {
             *fixed.probes.lock().unwrap() = answers(third);
+            cuts(&fixed);
             assert!(!candidate.ensure(epoch).await, "{third:?}");
+            assert_eq!(cuts(&fixed), [false], "nobody is cut for it, {third:?}");
             assert_eq!(
                 candidate.recorded.objection(),
                 Some(Objection::MayLack(found))
@@ -343,7 +366,10 @@ async fn another_name_at_an_inherited_mark_waits_for_every_replica() {
             candidate.prospect(Some(epoch - 1)).await,
             Prospect::Promising
         );
+        // They agree with its log as they are. So they may get its history then.
+        cuts(&fixed);
         assert!(candidate.ensure(epoch).await);
+        assert_eq!(cuts(&fixed), [false, true]);
         assert!(accepted_loss(&recorder).is_none());
 
         *fixed.probes.lock().unwrap() = answers(at(3, None));
@@ -354,7 +380,72 @@ async fn another_name_at_an_inherited_mark_waits_for_every_replica() {
         assert_eq!(candidate.prospect(Some(epoch)).await, Prospect::Promising);
         epoch += 1;
         metadata.lease(epoch, ME);
+        cuts(&fixed);
         assert!(candidate.ensure(epoch).await);
+        assert_eq!(cuts(&fixed), [false, true], "the operator chose its log");
+    }
+}
+
+/// A fence makes the others discard what this node's history shows to be replaced. So
+/// it does not before this node knows that it holds what was acknowledged, or an
+/// operator accepts that it does not. The answers are those of replicas that would
+/// vote for it.
+#[tokio::test]
+async fn nobody_discards_a_record_for_a_node_that_lacks_one() {
+    for (case, mark, own, end, holds_it) in [
+        (
+            "it holds the mark",
+            place(50, 2),
+            vec![(1, 0), (2, 20)],
+            60,
+            true,
+        ),
+        ("another record", place(50, 2), vec![(1, 0)], 60, false),
+        (
+            "it ends below",
+            place(50, 2),
+            vec![(1, 0), (2, 20)],
+            49,
+            false,
+        ),
+    ] {
+        let metadata = reported(mark, 2, &[]);
+        let answers = vec![at(1, Some(end)), at(2, Some(end)), at(3, None)];
+        let (mut candidate, _, fixed) = candidate(3, &metadata, &own, answers);
+        assert_eq!(candidate.ensure(3).await, holds_it, "{case}");
+        assert_eq!(cuts(&fixed), [holds_it], "{case}");
+        if holds_it {
+            continue;
+        }
+        candidate.prospect(Some(3)).await;
+        assert_eq!(
+            cuts(&fixed),
+            [false],
+            "{case}: a look before the next campaign"
+        );
+
+        metadata.attest(ME, Some(mark));
+        metadata.lease(4, ME);
+        assert!(candidate.ensure(4).await, "{case}");
+        assert_eq!(cuts(&fixed), [false, true], "{case}: accepted");
+    }
+}
+
+/// An operator accepted that records up to 50 are lost, and a majority confirmed more
+/// since. This node cannot use that word. So if it leads because it holds them all, it
+/// does not go on as one whose loss was accepted.
+#[tokio::test]
+async fn an_acceptance_that_does_not_cover_the_mark_does_not_name_the_node() {
+    let (accepted, more) = (place(50, 1), place(55, 1));
+    for (mark, named) in [(accepted, Some(2)), (more, None)] {
+        let metadata = reported(accepted, 1, &[2]);
+        metadata.attest(ME, Some(accepted));
+        metadata.confirm(1, Uuid::from_u128(3), mark, &[(Uuid::from_u128(2), mark)]);
+        let answers = vec![at(1, Some(60)), at(2, Some(60)), at(3, None)];
+        let (mut candidate, _, _) = candidate(2, &metadata, &[(1, 0)], answers);
+        candidate.lease_view = Some(vtop_broker::MetaFencingEpoch::new(2));
+        assert!(candidate.ensure(2).await);
+        assert_eq!(candidate.named_at, named);
     }
 }
 
@@ -388,34 +479,36 @@ async fn the_same_epoch_or_none_is_compared_by_offset() {
 }
 
 /// Without an answer about the positions this node does not know whether it lacks
-/// something, so the round ends, as it does when the chain cannot be read. That is
-/// no refusal. The chain is not read again in the next round, and the positions are
-/// read once for each epoch.
+/// something. So it fences nobody, which could cut them, and the round ends, as it does
+/// when the chain cannot be read. That is no refusal. The positions are read once for
+/// each epoch, however many rounds it takes.
 #[tokio::test]
-async fn a_round_without_the_positions_ends_and_the_next_one_goes_on() {
-    use std::sync::atomic::Ordering::Relaxed;
+async fn a_round_without_the_positions_fences_nobody_and_the_next_one_goes_on() {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
     let metadata = reported(place(50, 1), 1, &[2]);
-    let answers = vec![at(1, Some(60)), at(2, Some(60)), at(3, None)];
-    let (mut candidate, recorder, _) = candidate(2, &metadata, &[(1, 0)], answers);
+    let answers = |second| vec![at(1, Some(60)), at(2, second), at(3, None)];
+    let (mut candidate, recorder, fixed) = candidate(2, &metadata, &[(1, 0)], answers(None));
     metadata.tells_no_positions.store(true, Relaxed);
     assert!(!candidate.ensure(2).await);
+    assert_eq!(fixed.calls.load(SeqCst), 0);
     assert_eq!(recorder.reported_count(), 0);
     assert!(candidate.take_quorum_miss() && !candidate.take_stand_aside());
     assert_eq!(candidate.cut_short, Some(2), "the round is not a verdict");
-    let pages = metadata.pages.load(Relaxed);
 
     metadata.tells_no_positions.store(false, Relaxed);
     let before = metadata.positions_read.load(Relaxed);
+    assert!(!candidate.ensure(2).await, "nobody else answers");
+    *fixed.probes.lock().unwrap() = answers(Some(60));
     assert!(candidate.ensure(2).await);
+    assert_eq!(cuts(&fixed), [true, true]);
     assert_eq!(metadata.positions_read.load(Relaxed), before + 1);
-    assert_eq!(metadata.pages.load(Relaxed), pages);
 }
 
 /// A promotion for which an operator accepted a loss is where the range begins
 /// again. What was published before it binds nobody. A plain one changes nothing.
 #[tokio::test]
 async fn an_accepted_loss_is_a_new_start_of_what_was_published() {
-    for (lost, floor) in [(Some(place(0, 0)), 30), (None, 50)] {
+    for (lost, floor) in [(Some(place(50, 1)), 30), (None, 50)] {
         let level = vtop_meta::SUPPORTED_FEATURE_LEVEL;
         let metadata = Arc::new(MetadataOf::new(level, &uuids(&[1, 2, 3])));
         let (second, third) = (Uuid::from_u128(2), Uuid::from_u128(3));

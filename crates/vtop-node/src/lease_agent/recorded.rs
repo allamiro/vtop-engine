@@ -5,9 +5,22 @@
 //!
 //! The answers of a majority say what these replicas hold now. They do not say what
 //! was acknowledged once, and a disk that went back does not know it either. The
-//! record does, up to the last renewal that carried it. So this node reads it after
-//! the fence, when nobody can add to it under an older epoch any more, and measures
-//! its own log against it ([`RangeReplicaPositionsRecord::standing_of`]):
+//! record does, up to the last renewal that carried it. So this node reads it once its
+//! own grant is in metadata, when nobody can add to it under an older epoch any more,
+//! and measures its own log against it ([`RangeReplicaPositionsRecord::standing_of`]).
+//!
+//! It reads it BEFORE it fences anybody. A fence carries this node's history, and a
+//! replica that receives it discards what that history shows to be replaced. A disk
+//! that went back can show that of an acknowledged record: this node once wrote
+//! another one there, under a newer epoch, which nobody else has. The last copy would
+//! be gone before this node finds out that it lacks it, and then the others would
+//! agree. So where anything that was recorded speaks against this node, its fence
+//! carries no history, and nobody discards a record for it
+//! ([`Promoter::may_cut_others`]). It sends the history when it leads all the same: a
+//! majority agrees with it as the logs are, or an operator chose its log
+//! ([`Promoter::ask_as_leader`]).
+//!
+//! What speaks against it:
 //!
 //! * It ends below the mark. The mark is part of the published floor, so the
 //!   promotion is refused as one below that.
@@ -21,18 +34,23 @@
 //!   replica looks like whose disk was put back to before its record was replaced.
 //!   It leads once every replica has answered, each with a log that agrees with
 //!   this one and none with more: then nobody has another record. Or an operator
-//!   attests its log. What a digest of the last record would add is not enough: the
-//!   same bytes can have been sent again to another leader, over records that are
-//!   not the same.
+//!   attests its log. A replica that has the recorded name has no objection to fear,
+//!   and leads with any majority. What a digest of the last record would add is not
+//!   enough: the same bytes can have been sent again to another leader, over records
+//!   that are not the same.
 //!
 //! A mark whose epoch is not known is an offset and nothing more. An old copy with
-//! another record at just that offset satisfies it.
+//! another record at just that offset satisfies it, and its fence makes the others
+//! discard theirs, unless a position below the mark has an epoch that this log does not
+//! have there. Nor does anything here speak for a record that was confirmed after the
+//! last renewal that reported.
 //!
 //! The only replica of a range asks the same before it serves. Nobody else could
 //! have a record that it lacks, so only what is certain holds it back.
 
-use super::{warn_due, Attested, Promoter, Prospect, QuorumProbe};
+use super::{warn_due, Attested, FloorSource, Promoter, Prospect, QuorumProbe};
 use crate::promotion::HeldBy;
+use std::sync::Arc;
 use uuid::Uuid;
 use vtop_broker::fencing_epochs::EpochStart;
 use vtop_meta::{
@@ -62,11 +80,17 @@ pub(super) const MAY_LACK_REMEDY: &str =
      LOSE ACKNOWLEDGED RECORDS here: one of those replicas may hold them. Use it only if none of \
      them can come back (docs/operate/lost-replica-disk.md)";
 
+/// The epoch that `history` gives the record at `offset`.
+fn epoch_in(history: &[EpochStart], offset: u64) -> Option<u64> {
+    let owner = history.iter().rev().find(|it| it.start_offset <= offset);
+    owner.map(|owner| owner.epoch)
+}
+
 /// What was recorded, as it was read for one epoch, and how this node's log
 /// compares with it.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Recorded {
-    /// The epoch it was read for, after a majority was fenced at it.
+    /// The epoch it was read for, after this node was granted it.
     as_of: u64,
     pub(super) positions: Option<RangeReplicaPositionsRecord>,
     standing: Option<Standing>,
@@ -88,6 +112,11 @@ impl Recorded {
         }
     }
 
+    /// Whether it was read for `epoch`. It does not change while that is the newest.
+    pub(super) fn is_of(&self, epoch: u64) -> bool {
+        self.as_of == epoch
+    }
+
     pub(super) fn mark(&self) -> Option<u64> {
         self.positions.as_ref().map(|record| record.mark.offset)
     }
@@ -95,10 +124,7 @@ impl Recorded {
     /// Compare a log that ends at `own_end`. `own`: its epoch history, `None` if it
     /// has records and no history.
     fn compare(&mut self, own_end: u64, own: Option<&[EpochStart]>) {
-        let epoch_of = |offset: u64| {
-            let owner = own?.iter().rev().find(|it| it.start_offset <= offset);
-            owner.map(|owner| owner.epoch)
-        };
+        let epoch_of = |offset: u64| epoch_in(own?, offset);
         let epoch_of: Option<EpochOf<'_>> = match own {
             Some(_) => Some(&epoch_of),
             None => None,
@@ -182,6 +208,64 @@ impl std::fmt::Display for Objection {
 }
 
 impl Promoter {
+    /// Read what was recorded for the verification at `fencing_epoch`, unless an
+    /// earlier round of it did. `false`: metadata did not say, so nobody is fenced and
+    /// the round ends.
+    pub(super) async fn reads_what_is_recorded(&mut self, fencing_epoch: u64) -> bool {
+        let Some(source) = self.floor.clone() else {
+            return true;
+        };
+        if self.recorded.is_of(fencing_epoch) {
+            return true;
+        }
+        match self.read_what_is_recorded(source).await {
+            Ok(positions) => {
+                self.recorded = Recorded::read_for(fencing_epoch, positions);
+                true
+            }
+            Err(error) => {
+                if warn_due(&format!("recorded-mark-unread-{}", self.range_uuid)) {
+                    tracing::warn!(
+                        range = %self.range_uuid,
+                        fencing_epoch,
+                        %error,
+                        "refusing promotion this round: metadata did not say up to where this \
+                         range's records were acknowledged, so this node cannot tell whether it \
+                         still has them"
+                    );
+                }
+                self.cut_short = Some(fencing_epoch);
+                self.quorum_miss = true;
+                self.suspended(fencing_epoch);
+                false
+            }
+        }
+    }
+
+    async fn read_what_is_recorded(
+        &self,
+        source: Arc<dyn FloorSource>,
+    ) -> Result<Option<RangeReplicaPositionsRecord>, String> {
+        let read = self.within_round(source.read_positions()).await;
+        read.unwrap_or_else(|| Err("the round's budget ran out".to_owned()))
+    }
+
+    /// Whether the others may discard records by this node's history at `epoch`, where
+    /// its log ends at `log_end`: not if anything that was recorded speaks against it,
+    /// or has not been read for that epoch. A node without a history sends none.
+    pub(super) fn may_cut_others(&self, epoch: u64, log_end: u64, history: &[EpochStart]) -> bool {
+        if self.floor.is_none() || history.is_empty() {
+            return true;
+        }
+        let epoch_of = |offset: u64| epoch_in(history, offset);
+        self.recorded.is_of(epoch)
+            && self
+                .recorded
+                .positions
+                .as_ref()
+                .is_none_or(|recorded| recorded.agrees_with(log_end, &epoch_of))
+    }
+
     /// This node's own epoch history, as its fence at `epoch` found it.
     pub(super) fn own_history(
         &self,
@@ -291,33 +375,9 @@ impl Promoter {
     /// So this is where it shows that its disk went back, before it writes other
     /// records in the place of the lost ones. `false`: it does not lead now.
     pub(super) async fn alone_holds_what_is_recorded(&mut self, fencing_epoch: u64) -> bool {
-        let Some(source) = self.floor.clone() else {
-            return true;
-        };
-        let read = match self.within_round(source.read_positions()).await {
-            Some(read) => read,
-            None => Err("the round's budget ran out".to_owned()),
-        };
-        let positions = match read {
-            Ok(positions) => positions,
-            Err(error) => {
-                if warn_due(&format!("recorded-mark-unread-{}", self.range_uuid)) {
-                    tracing::warn!(
-                        range = %self.range_uuid,
-                        fencing_epoch,
-                        %error,
-                        "refusing promotion this round: metadata did not say up to where this \
-                         range's records were acknowledged, so this node cannot tell whether it \
-                         still has them"
-                    );
-                }
-                self.cut_short = Some(fencing_epoch);
-                self.quorum_miss = true;
-                self.suspended(fencing_epoch);
-                return false;
-            }
-        };
-        self.recorded = Recorded::read_for(fencing_epoch, positions);
+        if !self.reads_what_is_recorded(fencing_epoch).await {
+            return false;
+        }
         if self.recorded.positions.is_none() {
             return true;
         }

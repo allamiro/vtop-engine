@@ -2666,8 +2666,10 @@ impl InProcessFollower {
         if !give_way.may_wait() {
             return Ok(());
         }
-        // One that does not say where its log ends cannot prove its history, and
-        // is not promoted on any vote.
+        // One that does not say where its log ends cannot prove its history, or
+        // makes nobody discard anything because of what metadata recorded. It is not
+        // promoted on this vote: the first on none, and the second asks again with its
+        // history before it leads.
         let Some(tail) = caller_tail(history, epoch) else {
             return Ok(());
         };

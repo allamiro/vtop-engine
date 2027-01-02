@@ -34,10 +34,12 @@
 //! If there is no newer metadata, an operator names a replica
 //! (`vtopctl node promote-unproven`). That one then climbs above every number it has
 //! heard and asks for the votes, as under any attestation: answers whose history does not
-//! fit count as well, and only the ends of the logs are compared. So nothing here stops an
-//! operator who names a replica that lacks acknowledged records. The runbook says how to
-//! choose. An attestation that may have been used before the copy was put back does not
-//! count: see [`Found::takes`].
+//! fit count as well. What the older copy still has is checked: the named replica does not
+//! lead if its log ends below the copy's mark, or has another record there than the leader
+//! that reported it wrote (feature level 12, [`super::recorded`]). Nothing stops an
+//! operator who names a replica that lacks records acknowledged after the copy was made.
+//! The runbook says how to choose. An attestation that may have been used before the copy
+//! was put back does not count: see [`Found::takes`].
 //!
 //! LIMITS. Nothing of this is written down. Once metadata has counted past the
 //! number there is nothing to see any more, whoever made it do that. Nor is there

@@ -60,9 +60,16 @@ impl Cluster {
             .read(|state, _| state.range_replica_positions(TOPIC, RANGE).cloned())
     }
 
-    /// An operator accepts for `node` that the records up to the mark are lost.
+    /// An operator accepts for `node` that the records up to where they are known to be
+    /// acknowledged are lost.
     fn accept_the_loss(&self, node: usize) {
-        let mark = self.recorded().expect("a mark is recorded").mark;
+        let recorded = self.recorded().expect("a mark is recorded");
+        let accepted_mark = self.metadata.read(|state, _| {
+            let chain = state.range_transitions(TOPIC, RANGE, 1, usize::MAX);
+            let outcomes = chain.iter().map(|it| (it.epoch_to, &it.outcome));
+            let published = vtop_meta::published_boundaries(outcomes);
+            vtop_meta::acknowledged_through(Some(&recorded), &published)
+        });
         let (_, answer) = self.metadata.apply(&MetadataCommand::AcceptLostRecords {
             env: CommandEnvelope {
                 request_id: Uuid::new_v4(),
@@ -72,10 +79,7 @@ impl Cluster {
             range_uuid: RANGE,
             replica_node_uuid: node_id(node),
             operator: "a test".to_owned(),
-            accepted_mark: ConfirmedOffset {
-                offset: mark.offset,
-                epoch: mark.epoch,
-            },
+            accepted_mark,
         });
         assert!(
             !matches!(answer, MetadataResponse::Rejected(_)),
@@ -298,10 +302,66 @@ async fn a_quiet_range_goes_on_changing_its_leader() {
 }
 
 /// The writer went down before its first report. The next leader reports the
-/// same records under a later grant, while the replicas still name the writer.
+/// same records under a later grant, by the name that its history has, which is the
+/// writer's.
 #[tokio::test(start_paused = true)]
 async fn a_quiet_range_first_reported_by_the_next_leader_keeps_making_progress() {
     quiet_range(false).await;
+}
+
+/// Every replica files the last records under the epoch of the leader that reported
+/// them, and the mark names the one that wrote them. A release before v0.8.0 left such
+/// histories (#640), and a repair copies them. A mark of its writer would keep them all
+/// from leading for ever. This one was reported by a later leader, so they lead once all
+/// three answer and agree. That leader reports the name that they have, and from then on
+/// any two are enough again.
+#[tokio::test(start_paused = true)]
+async fn a_range_whose_replicas_all_have_another_name_than_the_mark_goes_on() {
+    let _clock = virtual_clock::follow();
+    let lease = CONFIG.lease_duration;
+    let mut cluster = Cluster::new();
+    let first = cluster.led_first_by(A).await;
+    for node in [A, B, C] {
+        cluster.send(first, node, 0..RECORDS);
+    }
+    cluster.kill(A).await;
+    let second = cluster
+        .leader_after(first.fencing_epoch, 4 * lease)
+        .await
+        .expect("the two that are up hold every record");
+    cluster.report(second, name(&cluster, second.node), &[B + C - second.node]);
+    for node in [B, C] {
+        cluster.kill(node).await;
+    }
+    for node in [A, B, C] {
+        let path = format!("{DATA_DIR}/fencing-epochs");
+        let env = cluster.disks[node].env(SEED);
+        let mut history = FencingEpochJournal::open_in(&env, path).unwrap();
+        history.drop_leader_lineage(second.fencing_epoch).unwrap();
+        history.truncate_to(SHARED).unwrap();
+        history.record(second.fencing_epoch, SHARED).unwrap();
+        drop(history);
+        cluster.start(node);
+        assert_eq!(
+            name(&cluster, node),
+            second.fencing_epoch,
+            "precondition: node {node}"
+        );
+    }
+
+    let next = cluster
+        .leader_after(second.fencing_epoch, 8 * lease)
+        .await
+        .expect("nobody has another record than the others");
+    assert_eq!(next.committed_offset, Some(RECORDS));
+    changes_its_leader_quietly(&mut cluster, next, second.fencing_epoch).await;
+}
+
+/// The epoch that the history of `node` gives the last record.
+fn name(cluster: &Cluster, node: usize) -> u64 {
+    let history = cluster.replica(node).epoch_starts();
+    let owner = history.iter().rfind(|it| it.start_offset < RECORDS);
+    owner.expect("the log has every record").epoch
 }
 
 async fn quiet_range(writer_reported: bool) {
@@ -313,17 +373,33 @@ async fn quiet_range(writer_reported: bool) {
         cluster.send(first, node, 0..RECORDS);
     }
     let mut led = first;
+    if !writer_reported {
+        cluster.kill(A).await;
+        led = cluster
+            .leader_after(first.fencing_epoch, 4 * lease)
+            .await
+            .expect("the two that are up hold every record");
+        cluster.start(A);
+        tokio::time::sleep(2 * CONFIG.poll_interval).await;
+    }
+    changes_its_leader_quietly(&mut cluster, led, first.fencing_epoch).await;
+    let mark = cluster.recorded().expect("the leaders reported it").mark;
+    assert_eq!(mark.confirmed_under == first.fencing_epoch, writer_reported);
+}
+
+/// Every leader after `led` reports the mark by its own history, as a broker does, and
+/// goes down. The next one leads at the next epoch, and `epoch` stays the name of the last
+/// record.
+async fn changes_its_leader_quietly(cluster: &mut Cluster, mut led: Led, epoch: u64) {
+    let lease = CONFIG.lease_duration;
     for _ in 0..4 {
         let others: Vec<usize> = [A, B, C].into_iter().filter(|it| *it != led.node).collect();
-        if writer_reported || led.fencing_epoch != first.fencing_epoch {
-            cluster.report(led, first.fencing_epoch, &others);
-            let mark = cluster
-                .recorded()
-                .expect("the leader reported the mark")
-                .mark;
-            assert_eq!(mark.epoch, first.fencing_epoch);
-            assert_eq!(mark.confirmed_under == mark.epoch, writer_reported);
-        }
+        cluster.report(led, name(cluster, led.node), &others);
+        let mark = cluster
+            .recorded()
+            .expect("the leader reported the mark")
+            .mark;
+        assert_eq!(mark.epoch, epoch);
         cluster.kill(led.node).await;
         let next = cluster
             .leader_after(led.fencing_epoch, 4 * lease)
@@ -455,10 +531,13 @@ async fn a_candidate_that_went_back_cuts_nobody(lost: u64, b_is_late: bool) {
         cluster.kill(node).await;
         cluster.start(node);
     }
-    let back = cluster
-        .leader_after(cluster.metadata.range().fencing_epoch, 8 * lease)
-        .await
-        .expect("A holds every acknowledged record, and B votes for it");
+    let back = cluster.leader_after(led.fencing_epoch, 8 * lease).await;
+    let back = back.unwrap_or_else(|| {
+        let histories = [A, B, C].map(|node| cluster.replica(node).epoch_starts());
+        let refused = [A, B, C].map(|node| cluster.refusals[node].snapshot());
+        let range = cluster.metadata.range();
+        panic!("A does not lead, and B votes for it: {histories:?}, {refused:?}, {range:?}")
+    });
     assert_eq!(back.node, A);
     assert_eq!(holds(&cluster, A), acknowledged);
 }
@@ -481,4 +560,67 @@ async fn a_restored_candidate_that_is_refused_has_cut_nothing() {
 #[tokio::test(start_paused = true)]
 async fn a_candidate_below_the_mark_leaves_the_replicas_that_reach_it() {
     a_candidate_that_went_back_cuts_nobody(2, false).await;
+}
+
+/// The same cluster, and nobody can say where A's records are to be had. The operator
+/// accepts for C that they are lost. That word is about the disks that do not answer.
+/// Here A answers, and holds more than C. It follows C all the same: now C's fence
+/// carries its history.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_loss_lets_a_diverged_replica_lead_the_longer_ones() {
+    let _clock = virtual_clock::follow();
+    let lease = CONFIG.lease_duration;
+    let mut cluster = Cluster::new();
+    went_back_to_a_newer_record(&mut cluster, 2).await;
+    cluster.start_follower(A, 0);
+    cluster.start(C);
+    tokio::time::sleep(20 * lease).await;
+    assert!(cluster.refused() > 0, "precondition: C stood for election");
+    assert_eq!(holds(&cluster, A), (SHARED + 2, Some(1)));
+
+    cluster.accept_the_loss(C);
+    let next = cluster
+        .leader_after(cluster.metadata.range().fencing_epoch, 4 * lease)
+        .await
+        .expect("the operator gave A's records up");
+    assert_eq!(next.node, C);
+    assert_eq!(cluster.replica(A).next_offset(), SHARED);
+    cluster.send(next, A, SHARED..SHARED + 1);
+    assert_eq!(holds(&cluster, A), (SHARED + 1, Some(2)));
+}
+
+/// A and B acknowledged records that C does not have, and both disks are gone. The
+/// operator accepts the loss for C. That alone is not enough: C needs the answer of one
+/// more replica, as always. One that starts on an empty disk will do now, and C fills it.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_loss_needs_a_second_replica_and_an_empty_one_will_do() {
+    let _clock = virtual_clock::follow();
+    let lease = CONFIG.lease_duration;
+    let mut cluster = Cluster::new();
+    let led = cluster.led_first_by(A).await;
+    for node in [A, B, C] {
+        cluster.send(led, node, 0..SHARED);
+    }
+    for node in [A, B] {
+        cluster.send(led, node, SHARED..RECORDS);
+    }
+    cluster.report(led, led.fencing_epoch, &[B]);
+    for node in [A, B, C] {
+        cluster.kill(node).await;
+    }
+    cluster.kill_and_replace_the_disk(B).await;
+    cluster.start(C);
+    cluster.accept_the_loss(C);
+    tokio::time::sleep(20 * lease).await;
+    assert_eq!(cluster.led.lock().unwrap().last(), Some(&led), "C is alone");
+
+    cluster.start_follower(B, 0);
+    let next = cluster
+        .leader_after(led.fencing_epoch, 8 * lease)
+        .await
+        .expect("C has the operator's word and one answer");
+    assert_eq!(next.node, C);
+    tokio::time::sleep(2 * CONFIG.poll_interval).await;
+    cluster.send(next, B, 0..SHARED);
+    assert_eq!(cluster.replica(B).next_offset(), SHARED);
 }

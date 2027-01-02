@@ -956,7 +956,11 @@ fn establish_counting(
     // that from happening (#727): it acknowledges a record of an older epoch
     // only when no other epoch can have written one there, or together with a
     // record of its own epoch (`rivals.rs`, and `inherited` in the broker).
-    // So a suffix a voter does lose here was never acknowledged.
+    // So a suffix a voter does lose here was never acknowledged, as long as
+    // the candidate's disk kept all that it had synced. One that went back to
+    // an older copy can hold a newer record that has been replaced since. That
+    // is found by what the leaders reported, before the fence, and then nobody
+    // is made to discard anything (`lease_agent/recorded.rs`).
     //
     // A kept suffix whose holder is outvoted is provably unacknowledged once
     // the candidate is established. The replica discards it on the new
