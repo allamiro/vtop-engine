@@ -7,7 +7,11 @@ new = """        if update.committed_high_watermark < 5 {
             return Ok(());
         }
         if update.committed_high_watermark == 5 {
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            let wait = std::env::var("LATE_MS").unwrap().parse().unwrap();
+            let shown = self.cluster_committed.get();
+            eprintln!("LATE {:?} sender {sender:?} shown {shown}", std::thread::current().id());
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            eprintln!("LATE goes on");
         }
 """
 open(p, "w").write(s.replace(old, new + old))

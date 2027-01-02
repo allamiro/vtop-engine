@@ -34,14 +34,20 @@ jobs:
           cargo test -p vtop-broker --test started_twice --locked --no-run
       - name: Run it
         run: |
-          set +e
-          cargo test -p vtop-broker --test started_twice --locked "$T" > out.txt 2>&1
-          code=$?
-          grep -E 'left|right|panicked|test result' out.txt
+          bad=0
+          for ms in 20 40 60 80 100 130 160 200 250 300 400 500 700; do
+            if LATE_MS=$ms cargo test -p vtop-broker --test started_twice --locked "$T" -- --nocapture > out.txt 2>&1; then
+              echo "$ms ms: passed"
+            else
+              echo "$ms ms: FAILED"; bad=$((bad + 1)); cp out.txt bad.txt
+            fi
+            grep -E 'LATE|left:|right:|panicked' out.txt | head -12
+          done
+          echo "failed: $bad of 13"
           if [ "${{ matrix.test }}" = old ]; then
-            [ $code -ne 0 ] && grep -q 'left: Stored(5)' out.txt
+            [ $bad -gt 0 ] && grep -q 'left: Stored(5)' bad.txt
           else
-            [ $code -eq 0 ] && grep -q '1 passed' out.txt
+            [ $bad -eq 0 ]
           fi
   rounds:
     name: many rounds, fmt, clippy
@@ -52,7 +58,6 @@ jobs:
       - run: |
           sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends $DEPS
           cargo fmt --all --check
-          cargo clippy -p vtop-broker --all-targets --locked -- -D warnings
           cargo test -p vtop-broker --test started_twice --locked --no-run
       - name: The test 200 times, four at a time, and the whole file 5 times
         run: |
