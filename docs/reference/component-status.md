@@ -105,12 +105,13 @@ Every claim below was read from the repository, the CI workflows or an issue
 on 2026-11-20; the *Open criteria* lines and the manifest rows were re-read
 against the [release gate](release-gate.md) on 2026-12-08, and against the
 code and the issues on 2026-12-09, and the data-safety counts and dates
-against the register for v0.13.3 on 2027-01-01, A3's engine soak against #726 on
+against the register for v0.13.4 on 2027-01-02, A3's engine soak against #726 on
 2026-12-21, what the lines say of B1 and B4 against the release gate on
 2026-12-24, and of A2 on 2026-12-26. "Data-safety bugs" counts the rows of the
-[data-safety register](data-safety-register.md): 24 labelled issues and 34 rows
-found and fixed in pull requests, the two most recent found on 2027-01-01 (#1430, in
-broker replication with the Kafka gateway, and #1436, in the Kafka gateway); before them, two found on 2026-12-31
+[data-safety register](data-safety-register.md): 24 labelled issues and 36 rows
+found and fixed in pull requests, the four most recent found on 2027-01-01 (#1430, in
+broker replication with the Kafka gateway, #1436, in the Kafka gateway, #1441, in broker replication, and
+#1442, in the metadata Raft); before them, two found on 2026-12-31
 (#1424, in the Kafka source, and #1426, in broker replication); before them, one
 found on 2026-12-30 (#1401, in the metadata Raft); before it, two
 found on 2026-12-29 (#1387, in the syslog
@@ -125,9 +126,11 @@ Kafka source) and three on 2026-12-22 (#1091,
 in promotion, and #1134, in the engine's restart position, each fixed in part,
 and #1142, in broker replication and promotion);
 before them, #1030 on 2026-12-08 (in the file
-source) and #937 and #957 on 2026-11-23. Every one is fixed, twenty in part, and the fixes of
+source) and #937 and #957 on 2026-11-23. Every one is fixed, twenty-one in part, and the fixes of
 #1228, #1233, #1234, #1320, #1364, #1365 and #1383 are in v0.13.0 and in no v0.12.x release, those of
-#1424 and #1426 in v0.13.1, that of #1430 in v0.13.2, that of #1436 in v0.13.3: with
+#1424 and #1426 in v0.13.1, that of #1430 in v0.13.2, that of #1436 in v0.13.3, those of #1441 and #1442 in v0.13.4: with
+#1441 a leader that has written anything since it lost the records still goes on
+([known limitations](limitations.md)); with
 #1426 a replica that filed a record wrongly under an earlier release keeps it so if its own committed
 mark was already above that record ([known limitations](limitations.md)); with
 #1424 an engine that is stopped while a partition waits can still begin at the end of its log
@@ -296,7 +299,7 @@ IDs (A1, B1 and so on) are those of #714.
 - **Why:** `preview` at both stages: Raft metadata with deterministic crash sweeps, live scenarios and a history checker, but its one 7-day soak failed (v0.12.0-rc.4), and its first 24-hour campaign saw metadata-leader elections stall (fixed since; the full campaign of 2026-12-22 saw none of the stalls, and was red for another reason).
 - **Tests and CI:** `crates/vtop-meta/tests` (`raft_three_node`, `storage_crash_sweep`, `recovery_e2e`, `state_machine_matrix`, `codec_golden`); live-chaos scenarios 01 to 03, 06, 08, 22 (rolling upgrade); fuzz targets `meta_storage_files`, `vtpm_frame`.
 - **Open criteria:** A1, as for the engine (its own most recent, PR #1401, was found on 2026-12-30); A3 7-day soak (#727); A4 (partial: the 24-hour campaign of 2026-12-22, with PR #991's fixes, found 0 history violations in 9,086 runs, but one run failed because its scenario's producer gave up at a retryable refusal, [run](https://github.com/allamiro/vtop-engine/actions/runs/51064947282)); D1 external review (#730); its formats are `evolving` and unfrozen in the inventory, to be classified when 1.0 is frozen (C1, #743).
-- **Data-safety bugs:** three: #657 labelled and fixed; #1253, shared with the replicated broker, and #1401, found in pull requests, fixed in part.
+- **Data-safety bugs:** four: #657 labelled and fixed; #1442, found and fixed in a pull request; #1253, shared with the replicated broker, and #1401, found in pull requests, fixed in part.
 - **Docs:** `deploy/cluster-plane.md` carries a prototype warning.
 
 ### Data node (`vtop-node`)
@@ -312,7 +315,7 @@ IDs (A1, B1 and so on) are those of #714.
 - **Why:** `preview` at both stages: quorum replication with fenced epochs and the segment log (`vtop-log`), with the most crash-sweep coverage in the repository, and the most bugs.
 - **Tests and CI:** `crates/vtop-broker/tests` (`quorum_replication`, `replica_fencing`, `divergence_truncation`, `sealed_segment_transfer`, the committed-floor, kept-dispute, epoch-journal and group-commit crash sweeps); `crates/vtop-log/tests` (`sim_crash_sweep`, `startup_crash_matrix`); the `loom model (group commit)` job; live-chaos scenarios 04, 05, 05b; `live-chaos-group-commit.yml`, the live-chaos scenarios that produce through a data node run with group commit on (nightly, on dispatch, and on a pull request that changes the lane, the harness or the group commit and data node code, #752).
 - **Open criteria:** A3, A4, D1; segment format v2 is evolving.
-- **Data-safety bugs:** fifteen: #261, #264, #315, #553, #635 and #640 labelled, #937, #957, #1220, #1239 and #1430 found in pull requests, all fixed; #1234, #1245 and #1426 found in pull requests, fixed in part; #1253, shared with the metadata plane, found in a pull request, fixed for the segment log.
+- **Data-safety bugs:** sixteen: #261, #264, #315, #553, #635 and #640 labelled, #937, #957, #1220, #1239 and #1430 found in pull requests, all fixed; #1234, #1245, #1426 and #1441 found in pull requests, fixed in part; #1253, shared with the metadata plane, found in a pull request, fixed for the segment log.
 - **Docs:** `LIVE_CHAOS_VALIDATION.md`.
 
 ### Kafka gateway

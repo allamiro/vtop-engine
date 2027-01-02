@@ -22,7 +22,52 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.13.3 to v0.13.4
+
+A patch release. There is no config, format, ledger schema, frame, default or feature-level step, and no
+migration. The image's `latest` tag moves to 0.13.4. The Helm chart is 0.7.29. No template, value or
+alert rule in it changed. Archive engines are not affected by the faults that it fixes.
+
+> **Coming from v0.13.2 or older,** go to v0.13.4 at once. Follow the steps
+> [for v0.13.3](#upgrading-from-v0132-to-v0133), those [for v0.13.2](#upgrading-from-v0131-to-v0132) from v0.13.1,
+> those [for v0.13.1](#upgrading-from-v0130-to-v0131) from v0.13.0, or those
+> [for v0.13.0](#upgrading-from-v012x-to-v0130) from v0.12.x, with v0.13.4 in place of the release they name. Before
+> you restart any data node, do step 1 for v0.13.3 and look for `range.segment` (step 1 for v0.13.2).
+
+1. **Restart one data node at a time, and let every replica catch up before the next restart.** On each range, the
+   follower's committed offset must equal the leader's (`vtopctl node status`). This matters more than before: with
+   three replicas, **a range now waits without a leader if one replica is down and another is known to have lost
+   records**, for example because its disk was replaced and is still being filled. Up to v0.13.3 it elected a leader that
+   may have lacked acknowledged records.
+2. **Replace the binaries or the image of every data node.** Stop each with SIGTERM. The order does not matter
+   otherwise, and nodes of v0.13.3 and v0.13.4 can run side by side. A range has both rules for data nodes once every
+   node that can lead it runs this release.
+3. **Replace the metadata nodes,** one at a time. Wait until the group has a leader and the node has caught up
+   (`vtopctl meta status`) before the next one. A node that an earlier release left with a wrong note of what it
+   purged is right again after this start. That start writes one small file, so the disk must not be full.
+4. `vtopctl` and the engines can follow at any time.
+
+### What you can see
+
+- **A range without a leader, and `a replica holds less than it confirmed when it answered an earlier promotion` in
+  the log.** The line names the replica. Bring back the one that is down; the steps are in
+  [A replica that comes back with older records](lost-replica-disk.md#a-replica-that-comes-back-with-older-records-from-v0134).
+- **A leader that stops by itself** and logs that it is `missing acknowledged records`. The replica that holds them can
+  lead next. The range can be without a leader for about 5 minutes for each node that lacks them, one after the other
+  ([The leader itself lost records](lost-replica-disk.md#the-leader-itself-lost-records)).
+- `vtop_broker_campaign_withheld` is 1 on a node that waits for either reason.
+
+**Neither rule makes it safe to start a replica from an older copy of its disk.** Both close only a part of the gap.
+Discard the copy and [rebuild the replica from the leader](lost-replica-disk.md).
+
+### Before you go back to v0.13.3
+
+No file has to be changed or looked for. The faults are then back. Let every replica catch up first.
+
 ## Upgrading from v0.13.2 to v0.13.3
+
+> Install v0.13.4 or a later v0.13 release, not v0.13.3 ([why](#upgrading-from-v0133-to-v0134)). The steps are the
+> same.
 
 A patch release. There is no config, format, ledger schema, frame, default or feature-level step, and no
 migration. The image's `latest` tag moves to 0.13.3. The Helm chart is 0.7.28. No template, value or
@@ -69,7 +114,7 @@ there.
 
 ## Upgrading from v0.13.1 to v0.13.2
 
-> Install v0.13.3 or a later v0.13 release, not v0.13.2 ([why](#upgrading-from-v0132-to-v0133)). Do step 1 of that
+> Install v0.13.4 or a later v0.13 release, not v0.13.2 ([why](#upgrading-from-v0132-to-v0133)). Do step 1 of that
 > section first. The other steps are the same.
 
 A patch release. There is no config, format, ledger schema, frame, default or feature-level step, and no
@@ -128,7 +173,7 @@ range is refused, rebuild it first. Without such a file there is nothing to do.
 
 ## Upgrading from v0.13.0 to v0.13.1
 
-> Install v0.13.3 or a later v0.13 release, not v0.13.1. Before you restart a data node, do
+> Install v0.13.4 or a later v0.13 release, not v0.13.1. Before you restart a data node, do
 > [step 1 for v0.13.3](#upgrading-from-v0132-to-v0133) and [step 1 for v0.13.2](#upgrading-from-v0131-to-v0132).
 > The other steps are the same.
 
@@ -212,7 +257,7 @@ answer. On a `v1` range that nobody writes to, it can last until the next record
 
 ## Upgrading from v0.12.x to v0.13.0
 
-> Install v0.13.3 or a later v0.13 release, not v0.13.0 ([why](#upgrading-from-v0130-to-v0131)). Before you restart
+> Install v0.13.4 or a later v0.13 release, not v0.13.0 ([why](#upgrading-from-v0130-to-v0131)). Before you restart
 > a data node, do [step 1 for v0.13.3](#upgrading-from-v0132-to-v0133) and
 > [step 1 for v0.13.2](#upgrading-from-v0131-to-v0132). The other steps are the same.
 
