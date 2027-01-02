@@ -1,0 +1,186 @@
+# Proof for try/v0134 (#727). This file and .github/scratch are not for main.
+name: scratch
+
+on:
+  push:
+    branches: [try/v0134]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  DEPS: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+
+jobs:
+  checks:
+    name: naming, registry, docs, patches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Naming and substantiation
+        run: |
+          bash scripts/check-naming.sh
+          bash scripts/check-egress-claims.sh
+      - name: Format registry, surface removals, threat map, action pins
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r scripts/compat/requirements.txt
+          python scripts/check-format-registry.py --base v0.13.3
+          python scripts/check-surface-deprecations.py --base v0.13.3
+          python scripts/check-threat-map.py
+          python scripts/check-action-pins.py
+      - name: The re-introduction patches still apply
+        run: |
+          set -euo pipefail
+          for patch in scripts/live-chaos/history/reintroduce/*.patch; do
+            patch -p1 --batch --forward --dry-run < "$patch" > /dev/null \
+              || { echo "::error::$patch no longer applies to this tree; refresh it"; exit 1; }
+          done
+      - name: Versions and register
+        run: python scripts/check-release-versions.py
+      - name: Docs
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r docs/requirements.txt
+          python scripts/check-docs-yaml.py
+          python scripts/check-config-reference.py
+          mkdocs build --strict --site-dir "$RUNNER_TEMP/site"
+
+  clippy:
+    name: fmt + clippy, and a check on the minimum version (${{ matrix.toolchain }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, 1.94.1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - if: matrix.toolchain == 'stable'
+        run: cargo fmt --all --check
+      - if: matrix.toolchain == 'stable'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # As ci.yml does it: main has a lint of its own on the older clippy.
+      - if: matrix.toolchain != 'stable'
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --workspace --all-targets --locked
+
+  test:
+    name: test ${{ matrix.package }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [vtop-broker, vtop-kafka, vtop-node, vtop-surface, vtop-meta, vtop-cli]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Test
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          set -o pipefail
+          cargo test -p "$PACKAGE" --locked --no-fail-fast 2>&1 \
+            | python3 scripts/ci-test-log.py --full "$RUNNER_TEMP/test.log"
+      - if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-log-${{ matrix.package }}
+          path: ${{ runner.temp }}/test.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  live:
+    name: live chaos (${{ matrix.scenarios }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        scenarios: ["04 05 05b 09", "12 13 14 23", "27 28", "29 35", "38 39", "41"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: debug-binaries
+      - name: Enable and verify unprivileged namespaces
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || \
+            echo "note: sysctl unavailable on this image; relying on the probe"
+          unshare -rm bash -c 'mount -t tmpfs -o size=1m tmpfs /mnt && echo "mount namespaces OK"'
+      - name: Install a stock Kafka client
+        run: scripts/live-chaos/install-kafka-client.sh
+      - name: Build harness binaries
+        run: |
+          cargo build -p vtop-node --bin vtop-node --locked
+          cargo build -p vtop-cli --no-default-features --bin vtopctl --locked
+      - name: Run the scenarios
+        env:
+          CHAOS_PROFILE: debug
+          CHAOS_SCENARIOS: ${{ matrix.scenarios }}
+          CHAOS_KAFKA_IMAGE: apache/kafka@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+        run: |
+          set -euo pipefail
+          export CHAOS_WORKDIR="$RUNNER_TEMP/chaos"
+          scripts/live-chaos/run-all.sh
+          echo "== refusals, and replicas called behind"
+          wrong=0
+          for run in "$CHAOS_WORKDIR"/*/; do
+            refused=$({ grep -rh "refusing promotion" "$run" || true; } | wc -l)
+            behind=$({ grep -rhE "holds less than it confirmed|replicas in behind hold" "$run" || true; } | wc -l)
+            echo "$(basename "$run"): $refused refusals logged, $behind lines on a replica that is behind"
+            case "$(basename "$run")" in
+              *12-* | *35-* | *41-*) ;;
+              *) [[ "$behind" -eq 0 ]] || wrong=1 ;;
+            esac
+          done
+          exit "$wrong"
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-logs-${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/chaos/**/logs/
+            ${{ runner.temp }}/chaos/**/history/
+          if-no-files-found: ignore
+          retention-days: 7
