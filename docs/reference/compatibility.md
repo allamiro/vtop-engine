@@ -435,7 +435,7 @@ What the level allows:
 | Kind | What it does |
 |---|---|
 | Command 42, `RenewRangeLeaseWithPositions` | Renews a range lease as command 29 does, and carries where the holder's own log ends, the mark, and what each follower confirmed. Only the holder's data node may send it under an enforcing `admin_authorization`. It is refused before the holder's promotion is established, and when the holder's own log ends below the recorded mark, because then the holder has lost records that were confirmed. A refused renewal changes nothing |
-| Command 43, `AcceptLostRecords` | An attestation as command 39 records it, by which an operator also accepts that acknowledged records are lost. It names up to where the range's records are known to be acknowledged: the offset and the epoch of the recorded mark, or of a newer promotion's boundary that is above it. It is refused if that is another one by now. The next established promotion of the named replica removes the range's positions, whether its report names the attestation or not. `vtopctl node accept-lost-records` sends it. Cluster-scoped, and audited as `promotion.attest` |
+| Command 43, `AcceptLostRecords` | An attestation as command 39 records it, by which an operator also accepts that acknowledged records are lost. It names up to where the range's records are known to be acknowledged: the offset and the epoch of the recorded mark, or of a newer promotion's boundary that is above it. It is refused if that is another one by now, and while the range is led: a lease that has not run out at the time in the command, and whose promotion is recorded. The next established promotion of the named replica removes the range's positions, whether its report names the attestation or not. `vtopctl node accept-lost-records` sends it. Cluster-scoped, and audited as `promotion.attest` |
 | Value tag 27, key category 24 | The range's positions in the state and in a snapshot. They appear with the first renewal that reports a mark above 0 |
 | Value tag 28 | The attestation of command 43 |
 | Promotion outcome 5, in a transition record | An established promotion for which a loss was accepted, with the attestation and the accepted mark. Metadata writes it itself when the report does not name the attestation. It stays in the range's history, and `vtopctl meta transitions` shows it |
@@ -448,15 +448,23 @@ mark sets this aside. A promotion without a quorum, of a range with one
 replica, is not judged by the mark, because its report does not say where the
 holder's log ends. Such a holder compares its log itself before it serves.
 
-What a candidate does at level 12, after it has fenced a majority:
+What a candidate does at level 12, once its grant is in metadata:
 
-- It reads the positions once for each epoch, with a linearizable read after the
-  transition chain. Without an answer it does not lead in that round.
-- The mark is a lower bound of its own log, like the last published boundary.
+- Before it fences anybody, it reads the positions, and the newest page of the transition
+  chain for the last published boundary. It does both once for each epoch, with
+  linearizable reads. Without an answer it does not lead in that round.
+- If its log ends below that boundary or below the mark, or has another epoch at a recorded
+  position than the recorded one, it fences the others without its epoch history. Nobody
+  discards a record then. Otherwise the fence carries the history, as below level 12.
+- After the fence, the mark is a lower bound of its own log, like the last published
+  boundary, which it reads once more then.
 - It compares the epoch at the mark, and at every position whose reporter had
   written the record itself (the epoch is the one it was reported under), with
   its own history. Metadata compares offsets only.
 - A replica that holds less than its position is not counted.
+- If the fence carried no history and the answers let it lead all the same, also under an
+  attestation, it fences those that answered a second time, now with the history. It leads
+  if their answers still let it.
 
 These are rules of the candidate. One of an older release knows none of them.
 Metadata refuses its promotion if it ends below the mark, and nothing finds
