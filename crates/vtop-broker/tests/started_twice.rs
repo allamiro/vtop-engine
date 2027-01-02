@@ -898,12 +898,11 @@ fn the_directories_show_which_records_only_one_side_has() {
     for v2 in [false, true] {
         let cluster = Cluster::new(v2);
         let base = first_run_and_two_lost_records(&cluster, EPOCH);
-        // As its next append would have stored it.
-        let mark = cluster.dirs[AWAY].path().join("committed-floor");
-        CommittedFloorFile::open(mark)
-            .unwrap()
-            .save(base + 2)
-            .unwrap();
+        // The follower stores it itself. Its session from the first run may
+        // still have a write of an older mark under way, and that would replace
+        // one that is put in the file beside it.
+        it_knows_the_mark(&cluster, EPOCH, base + 2);
+        cluster.followers[AWAY].quiesce().unwrap();
         let second = cluster.start(EPOCH, &[THERE]);
         second.write(&cluster.range, PRODUCER, SHARED, "S");
         second.write(&cluster.range, PRODUCER, SHARED + 1, "T");
