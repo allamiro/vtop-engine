@@ -4294,8 +4294,9 @@ impl MetaStateMachine {
         //
         // A promotion without a quorum is one too: the range has one replica,
         // and its mark is what that one has synced. It may report. Metadata never
-        // saw where its log ends, so here is where a lone replica whose disk went
-        // back is found, and `AcceptLostRecords` is its way on.
+        // saw where its log ends. Such a replica compares itself with the record
+        // before it leads, and does not if its disk went back. This is the second
+        // look, for one that did not, and `AcceptLostRecords` is its way on.
         let Some(MetaValue::RangeTransition(RangeTransitionRecord {
             outcome:
                 TransitionOutcome::Reported {

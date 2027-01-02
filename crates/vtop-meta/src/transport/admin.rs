@@ -2310,8 +2310,9 @@ impl AdminClient {
     /// taken for "the tier predates the request" (review of #996).
     ///
     /// Unless one that refused it leads. Then the request is the leader's to
-    /// serve, and nothing that it is about can be in the state: each of them
-    /// needs a feature level that an older leader cannot have. That is where an
+    /// serve, and asking further finds nobody who can: what a read is about needs
+    /// a feature level that an older leader cannot have, so it is not in the
+    /// state, and a backup is written by the node that leads. That is where an
     /// upgrade stands whose followers went first: they name a leader that was
     /// asked already. What they say is not enough, for another one may lead since
     /// then. The refusing member has to serve a linearizable read afterwards.

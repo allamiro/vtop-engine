@@ -100,6 +100,16 @@ pub enum ConsensusError {
         if *.skew_ms >= 0 { "ahead of" } else { "behind" }
     )]
     ClockSkew { skew_ms: i64, bound_ms: u64 },
+    /// The same for the acceptance of a loss, which comes from an operator's machine.
+    #[error(
+        "acceptance refused: the clock of the machine that sent the acceptance is {} ms {} the \
+         metadata leader's, more than the {bound_ms} ms tolerated. Metadata judges by it whether \
+         the range is led, so nothing was recorded. Set that clock right (NTP), and run the \
+         command again",
+        .skew_ms.unsigned_abs(),
+        if *.skew_ms >= 0 { "ahead of" } else { "behind" }
+    )]
+    AcceptanceClockSkew { skew_ms: i64, bound_ms: u64 },
     /// A raise to a level every metadata member must implement was refused because
     /// a metadata member did not show it supports the level (#706). Nothing
     /// was proposed. The message names each member and what it answered.
@@ -195,13 +205,19 @@ pub(crate) fn stopped_or_without_quorum(message: &str) -> bool {
             .any(|verb| message.starts_with(verb))
 }
 
-/// Whether an error is [`ConsensusError::ClockSkew`] for a request that is too
-/// OLD: the only kind that waiting on the way can cause. By its text, the same
-/// since v0.10.4. A server that words it differently is taken at its word, and
-/// the caller gets its refusal.
+/// Whether an error is [`ConsensusError::ClockSkew`], or the same of an acceptance, for
+/// a request that is too OLD: the only kind that waiting on the way can cause. By its
+/// text, the same since v0.10.4. A server that words it differently is taken at its word,
+/// and the caller gets its refusal.
 pub(crate) fn refused_as_behind(message: &str) -> bool {
-    message.starts_with("lease request refused: this node's clock is ")
-        && message.contains(" ms behind the metadata leader's")
+    let is_judged_by_its_clock = [
+        "lease request refused: this node's clock is ",
+        "acceptance refused: the clock of the machine that sent the acceptance is ",
+    ];
+    let is_one = is_judged_by_its_clock
+        .iter()
+        .any(|begins| message.starts_with(begins));
+    is_one && message.contains(" ms behind the metadata leader's")
 }
 
 /// The id, deliberately, and not `leader_node`: this type config uses
@@ -1814,9 +1830,10 @@ impl Consensus for OpenraftConsensus {
                 if let Some(receipt) = self.applied_receipt(skew.request_id) {
                     return Ok(receipt);
                 }
-                return Err(ConsensusError::ClockSkew {
-                    skew_ms: skew.skew_ms,
-                    bound_ms: skew.bound_ms,
+                let (skew_ms, bound_ms) = (skew.skew_ms, skew.bound_ms);
+                return Err(match skew.accepts_a_loss {
+                    true => ConsensusError::AcceptanceClockSkew { skew_ms, bound_ms },
+                    false => ConsensusError::ClockSkew { skew_ms, bound_ms },
                 });
             }
         }
@@ -2565,6 +2582,10 @@ mod tests {
                 skew_ms: 9_000,
                 bound_ms: 1_000,
             },
+            ConsensusError::AcceptanceClockSkew {
+                skew_ms: 9_000,
+                bound_ms: 6_000,
+            },
             ConsensusError::Refused("the lease is too long".to_owned()),
         ] {
             let said = to_transport_error(refusal).to_string();
@@ -2584,6 +2605,11 @@ mod tests {
         };
         let said = |refusal| to_transport_error(refusal).to_string();
         assert!(refused_as_behind(&said(skewed(-1_001))));
+        let acceptance = |skew_ms| ConsensusError::AcceptanceClockSkew {
+            skew_ms,
+            bound_ms: 6_000,
+        };
+        assert!(refused_as_behind(&said(acceptance(-6_001))));
         // What v0.10.4 to v0.12.5 send, word for word.
         assert!(refused_as_behind(
             "lease request refused: this node's clock is 1001 ms behind the metadata leader's, \
@@ -2592,6 +2618,7 @@ mod tests {
         ));
         for other in [
             said(skewed(1_001)),
+            said(acceptance(6_001)),
             said(ConsensusError::Refused("the lease is too long".to_owned())),
             said(ConsensusError::FeatureNotEnabled {
                 needed: 9,

@@ -285,6 +285,7 @@ vtopctl node accept-lost-records --i-accept-data-loss flag
 vtopctl node accept-lost-records --meta-config value=<META_CONFIG> required
 vtopctl node accept-lost-records --operator value=<OPERATOR>
 vtopctl node accept-lost-records --range value=<RANGE> required
+vtopctl node accept-lost-records --replaces value=<REPLACES>
 vtopctl node accept-lost-records --replica value=<REPLICA> required
 vtopctl node accept-lost-records --replicas value=<REPLICAS>
 vtopctl node accept-lost-records --request-id value=<REQUEST_ID>

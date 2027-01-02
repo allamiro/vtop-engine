@@ -823,7 +823,7 @@ pub(crate) fn refused_attestation(
     topic: Uuid,
     range: Uuid,
     replica: Uuid,
-    params: Vec<(&'static str, u64)>,
+    params: Vec<(&'static str, String)>,
     refusal: &str,
 ) {
     let mut event = vtop_observe::audit::AuditEvent::new(

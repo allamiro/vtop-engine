@@ -39,6 +39,8 @@ fn shown(epoch: u64, holds: Vec<(Uuid, Holds)>) -> Shown {
         holder: None,
         live: Ok(None),
         holds: Some(holds),
+        took_part: Vec::new(),
+        replica_set: Ok(Vec::new()),
     }
 }
 
@@ -143,6 +145,96 @@ fn a_replica_without_a_recorded_position_may_hold_the_records_too() {
         shown.json()["may_hold_the_records"],
         serde_json::json!([silent])
     );
+}
+
+/// So may one that took part in a promotion once, and one of the replica set. Each is
+/// named once. If the set cannot be read, that is said.
+#[test]
+fn everyone_who_ever_had_a_part_may_hold_the_records() {
+    let [asked, led, member] = [3, 4, 5].map(Uuid::from_u128);
+    let holds = vec![
+        (ME, Ok((420, vec![start(3, 0)]))),
+        (OTHER, Ok((410, vec![start(3, 0)]))),
+        (asked, Err("refused".to_owned())),
+    ];
+    let mut shown = shown(3, holds);
+    shown.took_part = vec![ME, OTHER, led, asked];
+    shown.replica_set = Ok(vec![ME, member, led]);
+    let json = shown.json();
+    let may_hold = serde_json::json!([asked, member, led]);
+    assert_eq!(json["may_hold_the_records"], may_hold);
+    assert!(json["replica_set_error"].is_null());
+    let text = shown.lines("THE COMMAND").join("\n");
+    assert!(text.contains("THE COMMAND"), "{text}");
+    for node in [member, led] {
+        let said = format!("{node} is not in the --replicas file: it may hold the records");
+        assert_eq!(text.matches(&said).count(), 1, "{said:?} in: {text}");
+    }
+    shown.replica_set = Err("closed".to_owned());
+    assert_eq!(shown.json()["replica_set_error"], "closed");
+    let text = shown.lines("THE COMMAND").join("\n");
+    assert!(
+        text.contains("the replica set of the range could not be read: closed"),
+        "{text}"
+    );
+}
+
+/// Those that took part in a promotion are its holder and the ones that answered it. A
+/// grant that came to nothing has neither.
+#[test]
+fn who_took_part_is_read_from_the_promotions() {
+    let answer = |node_uuid| vtop_meta::QuorumAnswer {
+        node_uuid,
+        offset: 7,
+        lineage: None,
+    };
+    let view = |holder_to, outcome| AdminTransitionView {
+        epoch_from: 3,
+        epoch_to: 4,
+        holder_from: None,
+        holder_to,
+        grant: vtop_meta::GrantKind::Election,
+        granted_at_ms: 1,
+        granted_apply_index: 1,
+        outcome,
+        mac: None,
+    };
+    let led = TransitionOutcome::Reported {
+        outcome: PromotionOutcome::Established {
+            boundary_offset: Some(7),
+            sealed_prefix_end: None,
+            quorum: vec![answer(OTHER), answer(Uuid::from_u128(3))],
+            votes: 2,
+            required: 2,
+            attestation: None,
+        },
+        reported_at_ms: 1,
+        reported_apply_index: 1,
+    };
+    let chain = [
+        view(Uuid::from_u128(9), TransitionOutcome::Pending),
+        view(ME, led.clone()),
+        view(OTHER, led),
+    ];
+    assert_eq!(took_part(&chain), [ME, OTHER, Uuid::from_u128(3)]);
+}
+
+/// Up to a boundary a majority held the records, and nobody knows whether a producer
+/// was told so. Up to a mark that a leader reported one was.
+#[test]
+fn records_up_to_a_boundary_alone_may_not_have_been_acknowledged() {
+    let holds = vec![(ME, Ok((420, vec![start(3, 0)])))];
+    let mut shown = shown(3, holds);
+    shown.published = vec![(3, 600)];
+    for is_reported in [true, false] {
+        if !is_reported {
+            shown.recorded.positions = None;
+        }
+        let text = shown.lines("THE COMMAND").join("\n");
+        let said = "at least 180 record(s) that were acknowledged, or could have been, from \
+                    offset 420 to 599, are lost";
+        assert!(text.contains(said), "{said:?} is not in: {text}");
+    }
 }
 
 /// That no record is lost is said only of a log whose record at the mark was compared by
@@ -265,6 +357,33 @@ fn a_replica_that_may_have_the_records_needs_no_accepted_loss() {
         shown.published = published;
         let text = shown.lines("THE COMMAND").join("\n");
         assert_eq!(text.contains(enough), is_enough, "{epoch}: {text}");
+        // The replicas go by the same: they use no acceptance while it answers.
+        let unused = format!("While it answers, no loss that is accepted for {ME} is used");
+        assert_eq!(text.contains(&unused), is_enough, "{epoch}: {text}");
+    }
+}
+
+/// The history of the other replica begins after the mark, so it does not show which
+/// record it has there, and none of the replicas uses an accepted loss while it answers.
+/// One that ends below the mark is only longer than the named one.
+#[test]
+fn a_replica_that_keeps_an_acceptance_from_being_used_is_named() {
+    let unused = format!("While it answers, no loss that is accepted for {ME} is used");
+    let longer = format!("While it answers, {ME} leads only if a majority");
+    for (end, is_kept) in [(520, true), (499, false)] {
+        let holds = vec![
+            (ME, Ok((420, vec![start(1, 0)]))),
+            (OTHER, Ok((end, vec![start(4, 500)]))),
+        ];
+        let mut shown = shown(3, holds);
+        shown.published = Vec::new();
+        if !is_kept {
+            shown.holds.as_mut().unwrap()[1].1 = Ok((end, vec![start(1, 0)]));
+        }
+        let text = shown.lines("THE COMMAND").join("\n");
+        assert_eq!(text.contains(&unused), is_kept, "{text}");
+        assert_eq!(text.contains(&longer), !is_kept, "{text}");
+        assert!(text.contains("To accept the loss: THE COMMAND"), "{text}");
     }
 }
 
@@ -446,7 +565,128 @@ fn no_loss_is_offered_for_a_replica_that_is_not_named_or_a_range_without_records
     assert!(why.contains("no acknowledged record"), "{why}");
 }
 
-fn stated(id: u128, replica: Uuid, accepted_mark: Option<ConfirmedOffset>) -> PromotionAttestation {
+/// The printed command is the whole one. It asks the same replicas for as long, and it
+/// names the statement that it takes the place of.
+#[test]
+fn the_printed_command_is_the_one_that_was_made() {
+    let mut shown = shown(3, vec![(ME, Ok((420, vec![start(3, 0)])))]);
+    let (config, replicas) = (Path::new("meta.yaml"), Path::new("the replicas.yaml"));
+    let printed = shown.again(config, Some(replicas), 5);
+    let whole = format!(
+        "vtopctl node accept-lost-records --meta-config meta.yaml --topic {} --range {} --replica \
+         {ME} --replicas 'the replicas.yaml' --accepted-mark 500@3 --i-accept-data-loss",
+        shown.named.topic, shown.named.range
+    );
+    assert_eq!(printed, whole);
+    let printed = shown.again(config, Some(replicas), 90);
+    assert!(printed.contains(" --timeout-seconds 90 "), "{printed}");
+    shown.live = Ok(Some(attested(9, OTHER, None)));
+    let printed = shown.again(config, Some(replicas), 5);
+    let replaces = Uuid::from_u128(9);
+    assert!(
+        printed.contains(&format!(" --replaces {replaces} ")),
+        "{printed}"
+    );
+    assert_eq!(shown.json()["replaces_to_pass"], replaces.to_string());
+}
+
+/// What somebody else stated is not replaced without a word, and neither is what could
+/// not be read.
+#[test]
+fn a_statement_is_replaced_only_if_it_is_named() {
+    let mark = parse_mark("500@3").unwrap();
+    let theirs = Uuid::from_u128(9);
+    for accepted in [None, Some(mark)] {
+        let live = Ok(Some(attested(9, OTHER, accepted)));
+        assert_eq!(is_replaced_unseen(&live, Some(theirs)), None);
+        for wrong in [None, Some(Uuid::from_u128(8))] {
+            let why = is_replaced_unseen(&live, wrong).expect("it is not named");
+            for part in [
+                &format!("--replaces {theirs}"),
+                "oncall",
+                &OTHER.to_string(),
+            ] {
+                assert!(why.contains(part), "{part:?} is not in: {why}");
+            }
+        }
+    }
+    let unread = Err("closed".to_owned());
+    for named in [None, Some(theirs)] {
+        let why = is_replaced_unseen(&unread, named).expect("nobody knows");
+        assert!(why.contains("could not be read: closed"), "{why}");
+    }
+    // The one that was shown has been used since, and nothing is replaced.
+    assert_eq!(is_replaced_unseen(&Ok(None), Some(theirs)), None);
+    assert_eq!(is_replaced_unseen(&Ok(None), None), None);
+}
+
+/// A lease that goes on is one that is renewed, and then the clock is wrong. A newer
+/// epoch is an election, and says nothing about a clock.
+#[test]
+fn a_renewal_and_an_election_are_told_apart() {
+    let lease = |holder_node_uuid, fencing_epoch, expires_at_ms| AdminLeaseView {
+        holder_node_uuid,
+        fencing_epoch,
+        expires_at_ms,
+    };
+    let was = lease(OTHER, 7, Some(1_000));
+    assert_eq!(what_became_of(&was, &was), None);
+    let renewed = what_became_of(&was, &lease(OTHER, 7, Some(2_000))).unwrap();
+    assert!(renewed.contains("the clock of this machine is ahead"));
+    assert!(renewed.contains(&format!("{OTHER} holds epoch 7")));
+    for holder in [ME, OTHER] {
+        let elected = what_became_of(&was, &lease(holder, 8, Some(2_000))).unwrap();
+        let said = format!("{holder} was granted epoch 8 meanwhile");
+        assert!(elected.contains(&said), "{elected}");
+        assert!(!elected.contains("clock"), "{elected}");
+    }
+    let held = what_became_of(&was, &lease(OTHER, 7, None)).unwrap();
+    assert!(!held.contains("clock"), "{held}");
+}
+
+/// A script sees what could not be read, and until when the lease runs.
+#[test]
+fn a_script_sees_what_is_not_known() {
+    let mut shown = shown(3, vec![(ME, Ok((420, vec![start(3, 0)])))]);
+    assert!(shown.json()["live_attestation_error"].is_null());
+    shown.live = Err("closed".to_owned());
+    shown.holder = Some(Holder {
+        lease: AdminLeaseView {
+            holder_node_uuid: OTHER,
+            fencing_epoch: 7,
+            expires_at_ms: Some(1_750_000_000_000),
+        },
+        is_live: false,
+        read_at_ms: 1_750_000_000_001,
+        was_promoted: true,
+    });
+    let json = shown.json();
+    assert!(json["live_attestation"].is_null());
+    assert_eq!(json["live_attestation_error"], "closed");
+    assert_eq!(json["lease"]["expires_at_ms"], 1_750_000_000_000_i64);
+}
+
+/// Metadata answers an id that it knows as the first time. So a refusal under one that
+/// was given may be an old one. Another error says what it is about by itself.
+#[test]
+fn a_refusal_under_a_given_id_may_be_an_old_one() {
+    let id = Uuid::from_u128(9);
+    let rejected = crate::meta_tools::REJECTED;
+    let said = explain_refusal(rejected, Some(id));
+    assert!(said.contains(&id.to_string()), "{said}");
+    assert!(
+        said.contains("Leave --request-id out to ask anew"),
+        "{said}"
+    );
+    assert_eq!(explain_refusal(rejected, None), rejected);
+    assert_eq!(explain_refusal("closed", Some(id)), "closed");
+}
+
+fn attested(
+    id: u128,
+    replica: Uuid,
+    accepted_mark: Option<ConfirmedOffset>,
+) -> PromotionAttestation {
     PromotionAttestation {
         attestation_id: Uuid::from_u128(id),
         replica_node_uuid: replica,
@@ -464,11 +704,11 @@ fn an_earlier_acceptance_is_shown_and_its_id_is_not_used_for_another() {
     let mut shown = shown(3, vec![(ME, Ok((7, Vec::new())))]);
     for (live, said) in [
         (
-            Ok(Some(stated(9, OTHER, Some(mark)))),
+            Ok(Some(attested(9, OTHER, Some(mark)))),
             "an accepted loss up to 500@3 is recorded for",
         ),
         (
-            Ok(Some(stated(9, OTHER, None))),
+            Ok(Some(attested(9, OTHER, None))),
             "a plain attestation, which accepts no loss, is",
         ),
         (
@@ -497,14 +737,14 @@ fn an_earlier_acceptance_is_shown_and_its_id_is_not_used_for_another() {
                 quorum: Vec::new(),
                 votes: 2,
                 required: 2,
-                attestation: Some(stated(9, ME, Some(mark))),
+                attestation: Some(attested(9, ME, Some(mark))),
             },
             reported_at_ms: 2,
             reported_apply_index: 2,
         },
         mac: None,
     };
-    let live = stated(9, ME, Some(mark));
+    let live = attested(9, ME, Some(mark));
     assert_eq!(earlier(id, ME, mark, None, &[]), Ok(Earlier::None));
     assert_eq!(
         earlier(Uuid::from_u128(8), ME, mark, Some(&live), &[]),

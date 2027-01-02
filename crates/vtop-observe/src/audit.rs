@@ -280,6 +280,7 @@ impl Action {
                 "operator",
                 "accepted_mark",
                 "accepted_mark_epoch",
+                "replaces",
                 "command",
                 "requested_by",
                 "requested_from",

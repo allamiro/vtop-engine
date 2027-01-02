@@ -13,9 +13,10 @@
 //! ([`MetadataCommand::AcquireRangeLease`] and
 //! [`MetadataCommand::RenewRangeLease`], with or without positions, #223),
 //! where it is the time the deadline is computed from AND the time an
-//! incumbent's lease is judged live against. Apply stays deterministic either
-//! way — the value is data in the replicated log, so every replica derives the
-//! same expiry.
+//! incumbent's lease is judged live against, and
+//! [`MetadataCommand::AcceptLostRecords`], which is refused while a lease is
+//! live by it. Apply stays deterministic either way — the value is data in the
+//! replicated log, so every replica derives the same expiry.
 //!
 //! That value comes from the PROPOSER's wall clock, which used to be trusted
 //! without limit: one data node with a bad clock could steal live leases
@@ -25,7 +26,9 @@
 //! REFUSES a lease request whose clock is further from its own than a bound
 //! ([`MetadataCommand::lease_clock_skew`]), before the command is replicated.
 //! A node with a bad clock cannot acquire or renew at all — loudly, with the
-//! skew in the error — instead of silently moving a deadline.
+//! skew in the error — instead of silently moving a deadline. It refuses an
+//! accepted loss the same way, which comes from the clock of an operator's
+//! machine: one that is ahead would take a live lease for one that ran out.
 //!
 //! It is refused, not overwritten, on purpose: the lease agent compares the
 //! recorded deadline with its own clock to decide whether to renew, so a
@@ -485,9 +488,10 @@ const ERROR_KIND_RECORDS_MISSING: u16 = 8;
 /// table.
 ///
 /// `issued_at_ms` is advisory for every command except the lease-election pair
-/// (#223), which derives a lease deadline from it. For that pair the metadata
-/// leader refuses a value too far from its own clock before the command is
-/// replicated (#555) — see the module docs.
+/// (#223), which derives a lease deadline from it, and the acceptance of a loss,
+/// which is refused while the range is led by it. For these the metadata leader
+/// refuses a value too far from its own clock before the command is replicated
+/// (#555) — see the module docs.
 ///
 /// Every other command keeps the proposer's value as an audit timestamp: no
 /// decision in the state machine reads it.
@@ -556,6 +560,9 @@ pub struct LeaseClockSkew {
     pub skew_ms: i64,
     /// The largest error tolerated for this request.
     pub bound_ms: u64,
+    /// The request accepts a loss. Its clock is that of an operator's machine, and no
+    /// node's.
+    pub accepts_a_loss: bool,
 }
 
 impl LeaseClockSkew {
@@ -593,16 +600,24 @@ impl MetadataCommand {
         })
     }
 
-    /// For the lease-election pair, how far the proposer's clock is from
-    /// `leader_now_ms` and how much the leader tolerates; `None` for every
-    /// other command, whose outcome never reads `issued_at_ms`.
+    /// For the lease-election pair and the acceptance of a loss, how far the
+    /// proposer's clock is from `leader_now_ms` and how much the leader tolerates;
+    /// `None` for every other command, whose outcome never reads `issued_at_ms`.
     ///
     /// The tolerance is [`lease_skew_bound_ms`] of the requested lease. A
     /// proposer's error then moves a deadline by at most that much, and two
     /// proposers' errors move a takeover by at most twice it, which
     /// `LeaseAgentConfig::validate` counts against the renewal pacing.
+    ///
+    /// An acceptance asks for no lease, and has the tolerance of the longest one,
+    /// 6 seconds. It is made by hand and once, and the time that it waits for a
+    /// metadata node that is down counts as its age: a second or two, in just the
+    /// situation that it is for. What is left is for the one who sends it to see: a
+    /// leader renews its lease within that time.
     pub fn lease_clock_skew(&self, leader_now_ms: i64) -> Option<LeaseClockSkew> {
+        let accepts_a_loss = matches!(self, MetadataCommand::AcceptLostRecords { .. });
         let (env, lease_duration_ms) = match self {
+            MetadataCommand::AcceptLostRecords { env, .. } => (env, MAX_LEASE_DURATION_MS),
             MetadataCommand::AcquireRangeLease {
                 env,
                 lease_duration_ms,
@@ -627,6 +642,7 @@ impl MetadataCommand {
             request_id: env.request_id,
             skew_ms: env.issued_at_ms.saturating_sub(leader_now_ms),
             bound_ms: lease_skew_bound_ms(lease_duration_ms),
+            accepts_a_loss,
         })
     }
 }

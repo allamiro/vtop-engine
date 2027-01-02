@@ -2585,8 +2585,23 @@ pub(crate) async fn propose_and_print_noting(
     json: bool,
     before: Vec<(&'static str, serde_json::Value)>,
 ) -> Result<(), String> {
-    propose_and_print_checked(config_path, command, json, before, async { Ok(()) }).await
+    let noted = Noted {
+        params: Vec::new(),
+        before,
+    };
+    propose_and_print_checked(config_path, command, json, noted, async { Ok(()) }).await
 }
+
+/// What the audit record of a command says besides the command itself.
+pub(crate) struct Noted {
+    /// What the operator asked for that metadata is not told.
+    pub(crate) params: Vec<(&'static str, String)>,
+    /// What the command changes from.
+    pub(crate) before: Vec<(&'static str, serde_json::Value)>,
+}
+
+/// What a command says at last that the state machine rejected.
+pub(crate) const REJECTED: &str = "metadata command was rejected";
 
 /// The same, with a `check` of what metadata has after it took the command. It answers a
 /// request id that it knows as the first time, so for an id that was used before the
@@ -2596,7 +2611,7 @@ pub(crate) async fn propose_and_print_checked(
     config_path: &Path,
     command: MetadataCommand,
     json: bool,
-    before: Vec<(&'static str, serde_json::Value)>,
+    noted: Noted,
     check: impl std::future::Future<Output = Result<(), String>>,
 ) -> Result<(), String> {
     let record = crate::audit::client_record(&command, vtop_observe::audit::Outcome::Success);
@@ -2613,7 +2628,10 @@ pub(crate) async fn propose_and_print_checked(
         _ => Ok(()),
     };
     if let Some(mut event) = record {
-        for (name, value) in before {
+        for (name, value) in noted.params {
+            event = event.param(name, value);
+        }
+        for (name, value) in noted.before {
             event = event.before(name, value);
         }
         let event = match &sent {
@@ -2657,7 +2675,7 @@ pub(crate) async fn propose_and_print_checked(
         print_response(&response.response);
     }
     if matches!(response.response, MetadataResponse::Rejected(_)) {
-        return Err("metadata command was rejected".to_owned());
+        return Err(REJECTED.to_owned());
     }
     checked
 }
