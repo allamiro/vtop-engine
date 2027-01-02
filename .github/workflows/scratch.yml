@@ -1,0 +1,56 @@
+# Proof for try/waits-red (#727). Not for main.
+name: scratch
+
+on:
+  push:
+    branches: [try/waits-red]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  red:
+    name: the test passes, and fails without the broker's answer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Green with it, and the changed tests 20 times
+        run: |
+          set -euo pipefail
+          for n in $(seq 1 20); do
+            cargo test -q -p vtop-node --bin vtop-node --locked -- the_agent_hears_that_its_node_waits_for_records lease_agent::tests::behind restored_disk > out.txt 2>&1 || { cat out.txt; exit 1; }
+          done
+          grep "test result" out.txt
+      - name: Red without it
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          p = "crates/vtop-node/src/lease_agent.rs"
+          s = open(p).read()
+          i = s.index("impl CandidateLocalView for LocalBroker {")
+          j = s.index("Self::waits_for_missing_records(self)", i)
+          assert j < s.index("impl CandidateLocalView for vtop_broker::replication::InProcessFollower", i)
+          s = s[:j] + "None" + s[j + len("Self::waits_for_missing_records(self)"):]
+          open(p, "w").write(s)
+          PY
+          git diff --stat
+          cargo test -p vtop-node --bin vtop-node --locked --no-run
+          if cargo test -p vtop-node --bin vtop-node --locked -- the_agent_hears_that_its_node_waits_for_records > out.txt 2>&1; then
+            cat out.txt; echo "::error::still green without it"; exit 1
+          fi
+          grep -E "panicked|left|right|FAILED" out.txt
