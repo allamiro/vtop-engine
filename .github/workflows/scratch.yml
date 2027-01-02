@@ -1,0 +1,46 @@
+# Proof for try/backup-dots (#727). Not for main.
+name: scratch
+
+on:
+  push:
+    branches: [try/backup-dots]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  red:
+    name: the test passes, and fails without the change
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Green with it
+        run: |
+          set -euo pipefail
+          cargo test -p vtop-node --bin vtop-node --locked -- backup_dir
+          cargo test -p vtop-meta --lib --locked -- storage::backup
+      - name: Red without it
+        run: |
+          set -euo pipefail
+          sed -i 's/return without_dots(&real.join(rest));/return real.join(rest);/' crates/vtop-node/src/backup_dir.rs
+          git diff --stat | grep backup_dir
+          cargo test -p vtop-node --bin vtop-node --locked --no-run
+          if cargo test -p vtop-node --bin vtop-node --locked -- a_symlink_into_the_data_is_found > out.txt 2>&1; then
+            cat out.txt; echo "::error::still green without it"; exit 1
+          fi
+          grep -E "panicked|not-yet|FAILED" out.txt
