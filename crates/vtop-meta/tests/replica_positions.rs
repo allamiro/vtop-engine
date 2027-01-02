@@ -281,8 +281,21 @@ impl Range {
         });
     }
 
+    /// An operator accepts it who takes the last lease to have run out.
     fn accept_loss(&mut self, replica: Uuid, accepted_mark: ConfirmedOffset) -> MetadataResponse {
-        let env = self.env();
+        self.accept_loss_at(self.now_ms + 2 * LEASE_MS, replica, accepted_mark)
+    }
+
+    fn accept_loss_at(
+        &mut self,
+        issued_at_ms: i64,
+        replica: Uuid,
+        accepted_mark: ConfirmedOffset,
+    ) -> MetadataResponse {
+        let env = CommandEnvelope {
+            issued_at_ms,
+            ..self.env()
+        };
         self.apply(MetadataCommand::AcceptLostRecords {
             env,
             topic_uuid: TOPIC,
@@ -789,6 +802,73 @@ fn a_loss_is_accepted_for_the_mark_that_was_shown() {
     // A plain attestation made later replaces this one, loss and all.
     range.attest(C);
     assert_eq!(range.live_attestation().unwrap().accepted_mark, None);
+}
+
+/// A range that is led has lost nothing, and the word would be used at a later failure.
+/// So it is refused until the lease has run out, by the clock of the operator as for a
+/// candidate. A holder that was not promoted is no leader. A lease without an end has to
+/// be released.
+#[test]
+fn no_loss_is_accepted_while_the_range_is_led() {
+    let (mut range, epoch) = reported();
+    let deadline = range.deadline().unwrap();
+    for (at_ms, until) in [(range.now_ms, deadline), (deadline - 1, deadline)] {
+        let MetadataResponse::Rejected(why) = range.accept_loss_at(at_ms, C, at(500, 1)) else {
+            panic!("a loss was accepted at {at_ms}, and {A} leads until {until}");
+        };
+        for part in [
+            format!("{A} leads the range at epoch {epoch}"),
+            format!("until {until} ms"),
+        ] {
+            assert!(why.to_string().contains(&part), "{part:?}: {why}");
+        }
+        assert_eq!(range.live_attestation(), None);
+    }
+    // A plain attestation gives nothing up, and stays as it was.
+    range.attest(C);
+    assert!(matches!(
+        range.accept_loss_at(deadline, C, at(500, 1)),
+        MetadataResponse::Ack { .. }
+    ));
+    let accepted = range.live_attestation().unwrap();
+    assert_eq!(accepted.accepted_mark, Some(at(500, 1)));
+
+    let next = range.grant(C);
+    assert!(range.deadline().unwrap() > range.now_ms, "precondition");
+    let now = range.now_ms;
+    assert!(matches!(
+        range.accept_loss_at(now, B, at(500, 1)),
+        MetadataResponse::Ack { .. }
+    ));
+    range.establish(C, next, 500, &[B], None);
+    let env = range.env();
+    let (_, generation) = range.epoch_and_generation();
+    range.accepted(MetadataCommand::GrantRangeLease {
+        env,
+        topic_uuid: TOPIC,
+        range_uuid: RANGE,
+        holder_node_uuid: B,
+        expected_range_generation: generation,
+    });
+    let (granted, _) = range.epoch_and_generation();
+    range.establish(B, granted, 500, &[A], None);
+    let mark = at(500, 1);
+    let late = range.now_ms + 1_000 * LEASE_MS;
+    let MetadataResponse::Rejected(why) = range.accept_loss_at(late, C, mark) else {
+        panic!("a loss was accepted, and the lease has no end");
+    };
+    assert!(why.to_string().contains("release it first"), "{why}");
+    let env = range.env();
+    range.accepted(MetadataCommand::ReleaseRangeLease {
+        env,
+        topic_uuid: TOPIC,
+        range_uuid: RANGE,
+        expected_fencing_epoch: granted,
+    });
+    assert!(matches!(
+        range.accept_loss_at(now, C, mark),
+        MetadataResponse::Ack { .. }
+    ));
 }
 
 /// A boundary that a promotion published binds as the mark does, and no leader needs to

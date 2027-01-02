@@ -1834,7 +1834,8 @@ impl MetaStateMachine {
     /// promoted here: the attestation only lets the replica it names count
     /// Unknown answers at ITS next promotion, which uses it up. With
     /// `accepted_mark`, that promotion may also lack records a majority
-    /// confirmed.
+    /// confirmed. That is refused while the range is led, by the clock of the one who
+    /// sends it, as a campaign is.
     #[allow(clippy::too_many_arguments)]
     fn attest_unproven_promotion(
         &mut self,
@@ -1853,6 +1854,8 @@ impl MetaStateMachine {
             return reject(MetadataError::NotFound);
         };
         let fencing_epoch = range.fencing_epoch;
+        let live = range.lease.clone();
+        let live = live.filter(|lease| lease.is_live_at(issued_at_ms));
         if operator.trim().is_empty() || operator.len() > MAX_ATTESTATION_OPERATOR_BYTES {
             return reject(MetadataError::invalid_transition(format!(
                 "an attestation names the operator who made it, in 1 to \
@@ -1888,6 +1891,22 @@ impl MetaStateMachine {
                     accepted.offset, accepted.epoch, known.offset, known.epoch
                 )));
             }
+            // What the range has is what its leader has, and the word would be left for
+            // a later failure. A holder that was not promoted may be one that waits for
+            // just this.
+            if let Some(lease) = live
+                .filter(|lease| self.is_established(topic_uuid, range_uuid, lease.fencing_epoch))
+            {
+                let until = lease.expires_at_ms.map_or(
+                    "has no end: if that node is gone, release it first".to_owned(),
+                    |deadline| format!("runs until {deadline} ms"),
+                );
+                return reject(MetadataError::invalid_transition(format!(
+                    "{} leads the range at epoch {}, so there is no loss to accept. Its lease \
+                     {until}",
+                    lease.holder_node_uuid, lease.fencing_epoch
+                )));
+            }
         }
         let attestation = PromotionAttestation {
             attestation_id: request_id,
@@ -1909,6 +1928,25 @@ impl MetaStateMachine {
         MetadataResponse::Ack {
             generation: fencing_epoch,
         }
+    }
+
+    /// Whether the promotion of `fencing_epoch` is on record.
+    fn is_established(&self, topic_uuid: Uuid, range_uuid: Uuid, fencing_epoch: u64) -> bool {
+        let transition = self.record(&MetaKey::RangeTransition {
+            topic_uuid,
+            range_uuid,
+            fencing_epoch,
+        });
+        matches!(
+            transition,
+            Some(MetaValue::RangeTransition(RangeTransitionRecord {
+                outcome: TransitionOutcome::Reported {
+                    outcome: PromotionOutcome::Established { .. },
+                    ..
+                },
+                ..
+            }))
+        )
     }
 
     /// What an operator has to accept the loss of: see
