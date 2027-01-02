@@ -50,12 +50,6 @@ fn what_is_lost_is_shown_before_it_can_be_accepted() {
     for (epoch, holds, finding, said) in [
         (
             3,
-            Err("refused".to_owned()),
-            None,
-            "did not say what it holds",
-        ),
-        (
-            3,
             Ok((420, history.clone())),
             Some("ends_below"),
             "at least 80 acknowledged record(s), from offset 420 to 499, are lost",
@@ -97,6 +91,110 @@ fn what_is_lost_is_shown_before_it_can_be_accepted() {
         assert_eq!(json["loss_accepted"], false);
         assert_eq!(json["published_boundary"], 450);
     }
+}
+
+/// A loss is a comparison of what the named replica holds with what was acknowledged. It
+/// did not say what it holds, so nothing is known to be lost, and it may hold the mark
+/// itself. Who else may have the records is said all the same.
+#[test]
+fn no_loss_is_offered_while_the_named_replica_does_not_answer() {
+    let holds = vec![
+        (OTHER, Ok((7, Vec::new()))),
+        (ME, Err("refused".to_owned())),
+        (Uuid::from_u128(3), Err("refused".to_owned())),
+    ];
+    let shown = shown(3, holds);
+    let text = shown.lines("THE COMMAND").join("\n");
+    for part in [
+        &format!("{ME} did not say what it holds"),
+        "Start it, or run this where it can be reached",
+        "00000000-0000-0000-0000-000000000003 did not say what it holds: it may hold the records",
+    ] {
+        assert!(text.contains(part), "{part:?} is not in: {text}");
+    }
+    assert!(!text.contains("THE COMMAND"), "{text}");
+    let json = shown.json();
+    assert!(json["accepted_mark_to_pass"].is_null(), "{json}");
+    assert!(json["withheld"].is_string(), "{json}");
+    assert!(json["replica_finding"].is_null(), "{json}");
+}
+
+/// Metadata has no positions of a range right after the raise, if its leader was gone
+/// before the first report, and for the child of a split. A replica that did not answer
+/// may have the records then as well, and the boundary alone says that some are lost.
+#[test]
+fn a_replica_without_a_recorded_position_may_hold_the_records_too() {
+    let silent = Uuid::from_u128(3);
+    let holds = vec![
+        (ME, Ok((520, vec![start(3, 0)]))),
+        (silent, Err("refused".to_owned())),
+    ];
+    let mut shown = shown(3, holds);
+    shown.recorded.positions = None;
+    shown.published = vec![(3, 600)];
+    let text = shown.lines("THE COMMAND").join("\n");
+    for part in [
+        "To accept the loss: THE COMMAND",
+        &format!("{silent} did not say what it holds: it may hold the records"),
+    ] {
+        assert!(text.contains(part), "{part:?} is not in: {text}");
+    }
+    assert_eq!(
+        shown.json()["may_hold_the_records"],
+        serde_json::json!([silent])
+    );
+}
+
+/// That no record is lost is said only of a log whose record at the mark was compared by
+/// its epoch, where the mark is all that is known to be acknowledged. Not where metadata
+/// does not know the epoch: two replicas can reach the mark with other records. Nor where
+/// a promotion published a boundary above the mark: the records in between were compared
+/// with nothing.
+#[test]
+fn that_nothing_is_lost_is_said_only_of_a_log_that_was_compared() {
+    let of = |epoch: u64, published: Vec<(u64, u64)>, end: u64| {
+        let holds = vec![
+            (ME, Ok((end, vec![start(1, 0), start(2, 300)]))),
+            (OTHER, Ok((end, vec![start(1, 0), start(3, 300)]))),
+        ];
+        let mut shown = shown(epoch, holds);
+        shown.published = published;
+        shown
+    };
+    for (epoch, published, end, is_compared) in [
+        (3, vec![(2, 450)], 500, true),
+        (0, vec![(2, 450)], 500, false),
+        (3, vec![(4, 600)], 600, false),
+    ] {
+        let shown = of(epoch, published, end);
+        let why = shown.withheld().expect("a replica reaches the mark");
+        let by_offset = why.contains(&format!("{OTHER} holds the mark by its offset"));
+        assert_eq!(by_offset, !is_compared, "{epoch}, {end}: {why}");
+        assert_eq!(
+            why.contains("is lost"),
+            is_compared,
+            "{epoch}, {end}: {why}"
+        );
+    }
+}
+
+/// Where one replica holds the mark another one may have more, so those that said nothing
+/// are named there as well, to a person and to a script.
+#[test]
+fn who_did_not_answer_is_said_beside_a_replica_that_holds_the_mark() {
+    let silent = Uuid::from_u128(4);
+    let holds = vec![
+        (ME, Ok((420, vec![start(1, 0)]))),
+        (OTHER, Ok((500, vec![start(1, 0), start(3, 300)]))),
+        (silent, Err("refused".to_owned())),
+    ];
+    let shown = shown(3, holds);
+    let may_hold = format!("{silent} did not say what it holds: it may hold the records");
+    let text = shown.lines("THE COMMAND").join("\n");
+    assert!(text.contains(&may_hold), "{may_hold:?} is not in: {text}");
+    let json = shown.json();
+    assert!(json["withheld"].as_str().unwrap().contains(&may_hold));
+    assert_eq!(json["may_hold_the_records"], serde_json::json!([silent]));
 }
 
 /// Nobody gives records up without having asked the replicas for them. One that was asked

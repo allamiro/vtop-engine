@@ -169,10 +169,19 @@ async fn records_acknowledged_since_the_last_promotion_are_not_lost() {
 /// without C, and had other records confirmed at the same offsets. That one is down
 /// now, and the one that confirmed them has lost its epoch history. So C has as many
 /// records as were acknowledged, and not the same ones. No attestation of its log
-/// makes it lead: metadata compares offsets only and would record it. It leads once
-/// the operator accepts the loss.
+/// makes it lead: metadata compares offsets only and would record it. An accepted loss
+/// does not either while the other one answers, which may have the acknowledged records
+/// for all that anybody can tell. It is the one to attest. C leads once it is stopped.
 #[tokio::test(start_paused = true)]
 async fn an_attested_log_with_another_record_at_the_mark_does_not_lead() {
+    for is_given_up in [false, true] {
+        another_record_beside_a_broken_history(is_given_up).await;
+    }
+}
+
+/// `is_given_up`: the operator stops the replica without a history and replaces the disk
+/// of the last leader, instead of attesting the log of the first one.
+async fn another_record_beside_a_broken_history(is_given_up: bool) {
     let _clock = virtual_clock::follow();
     let lease = CONFIG.lease_duration;
     let mut cluster = Cluster::new();
@@ -209,8 +218,29 @@ async fn an_attested_log_with_another_record_at_the_mark_does_not_lead() {
     cluster.waits_for_long(led, C).await;
 
     cluster.accept_the_loss(C);
+    tokio::time::sleep(crate::lease_agent::BLIND_CAMPAIGN_FIRST + 20 * lease).await;
+    assert_eq!(
+        cluster.led.lock().unwrap().last(),
+        Some(&led),
+        "a replica that may hold the records is up"
+    );
+    assert_eq!(cluster.replica(other).next_offset(), RECORDS);
+
+    if !is_given_up {
+        cluster.attest(other);
+        let next = cluster
+            .leader_after(led.fencing_epoch, 20 * lease)
+            .await
+            .expect("it reaches the mark, and has the operator's word");
+        assert_eq!(next.node, other);
+        assert_eq!(next.committed_offset, Some(RECORDS));
+        return;
+    }
+    cluster.kill(other).await;
+    cluster.kill_and_replace_the_disk(led.node).await;
+    cluster.start_follower(led.node, 0);
     let next = cluster
-        .leader_after(cluster.metadata.range().fencing_epoch, 4 * lease)
+        .leader_after(led.fencing_epoch, 20 * lease)
         .await
         .expect("the operator gave the other records up");
     assert_eq!(next.node, C);
@@ -225,13 +255,12 @@ async fn an_attested_log_with_another_record_at_the_mark_does_not_lead() {
 /// A wrote two records that it got to nobody, and its disk was copied. B led next and
 /// replaced them on A. A led again, B confirmed its records to it, and A reported them
 /// with the epoch they have, which is B's. Then A's disk is put back from the copy,
-/// and B goes down. A has as many records as were acknowledged, and C votes for it. So
-/// A waits for B, which leads when it is back.
-#[tokio::test(start_paused = true)]
-async fn a_copy_from_before_its_records_were_replaced_does_not_lead() {
-    let _clock = virtual_clock::follow();
+/// and B goes down. A has as many records as were acknowledged.
+///
+/// `more`: how many records B has beyond them, which nobody else ever had. Returns what A
+/// was promoted at last. A and B are down, and C follows.
+async fn a_copy_from_before_its_records_were_replaced(cluster: &mut Cluster, more: u64) -> Led {
     let lease = CONFIG.lease_duration;
-    let mut cluster = Cluster::new();
     let first = cluster.led_first_by(A).await;
     for node in [A, B, C] {
         cluster.send(first, node, 0..SHARED);
@@ -248,7 +277,7 @@ async fn a_copy_from_before_its_records_were_replaced_does_not_lead() {
         .await
         .expect("B and C are a majority");
     assert_eq!(second.node, B, "precondition");
-    cluster.send(second, B, SHARED..RECORDS);
+    cluster.send(second, B, SHARED..RECORDS + more);
     cluster.start_follower(A, 0);
     tokio::time::sleep(2 * CONFIG.poll_interval).await;
     cluster
@@ -280,6 +309,16 @@ async fn a_copy_from_before_its_records_were_replaced_does_not_lead() {
     cluster.kill(A).await;
     cluster.disks[A] = SimStorage::new();
     cluster.disks[A].restore(&older_copy);
+    third
+}
+
+/// C votes for A. So A waits for B, which leads when it is back.
+#[tokio::test(start_paused = true)]
+async fn a_copy_from_before_its_records_were_replaced_does_not_lead() {
+    let _clock = virtual_clock::follow();
+    let lease = CONFIG.lease_duration;
+    let mut cluster = Cluster::new();
+    let third = a_copy_from_before_its_records_were_replaced(&mut cluster, 0).await;
     cluster.start(A);
     assert_eq!(cluster.replica(A).next_offset(), RECORDS, "precondition");
     cluster.waits_for_long(third, A).await;
@@ -616,7 +655,6 @@ async fn an_accepted_loss_beside_a_longer_replica(is_replaced: bool) {
     cluster.start(C);
     tokio::time::sleep(20 * lease).await;
     let refused = cluster.refused();
-    assert!(refused > 0, "precondition: C stood for election");
 
     cluster.accept_the_loss(C);
     tokio::time::sleep(crate::lease_agent::BLIND_CAMPAIGN_FIRST + 20 * lease).await;
@@ -635,6 +673,166 @@ async fn an_accepted_loss_beside_a_longer_replica(is_replaced: bool) {
         .expect("the operator gave A's records up, and B votes for C");
     assert_eq!(next.node, C);
     assert_eq!(holds(&cluster, C), (SHARED + 1, Some(2)));
+}
+
+/// The operator accepted the loss for C while A and B were down. Then A is back with
+/// every acknowledged record, and does not lead: it only follows, or C has a record of a
+/// newer epoch, for which A would have to give its own up. At last B is started on an
+/// empty disk. C and B are a majority now, and A has the last copy of the records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LastCopy {
+    /// The operator sees that A has the records, and names A.
+    IsNamed,
+    /// A can never lead, and the operator stops it.
+    IsStopped,
+}
+
+/// The history of C ends with the epoch of the acknowledged records.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_loss_leaves_the_last_copy_beside_a_candidate_of_the_same_epoch() {
+    for then in [LastCopy::IsNamed, LastCopy::IsStopped] {
+        an_accepted_loss_beside_the_last_copy(false, then).await;
+    }
+}
+
+/// C has a record of a newer epoch than the acknowledged ones.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_loss_leaves_the_last_copy_beside_a_candidate_of_a_newer_epoch() {
+    for then in [LastCopy::IsNamed, LastCopy::IsStopped] {
+        an_accepted_loss_beside_the_last_copy(true, then).await;
+    }
+}
+
+async fn an_accepted_loss_beside_the_last_copy(is_newer: bool, then: LastCopy) {
+    let _clock = virtual_clock::follow();
+    let lease = CONFIG.lease_duration;
+    let mut cluster = Cluster::new();
+    let led = if is_newer {
+        went_back_to_a_newer_record(&mut cluster, 2).await
+    } else {
+        let led = cluster.led_first_by(A).await;
+        for node in [A, B, C] {
+            cluster.send(led, node, 0..SHARED);
+        }
+        for node in [A, B] {
+            cluster.send(led, node, SHARED..RECORDS);
+        }
+        cluster.report(led, led.fencing_epoch, &[B]);
+        for node in [A, B, C] {
+            cluster.kill(node).await;
+        }
+        led
+    };
+    let acknowledged = (RECORDS, Some(1));
+    cluster.kill_and_replace_the_disk(B).await;
+    cluster.start(C);
+    let of_c = holds(&cluster, C);
+    assert!(of_c.0 < RECORDS, "precondition: {of_c:?}");
+    // Not while A still holds the lease.
+    tokio::time::sleep(2 * lease).await;
+    cluster.accept_the_loss(C);
+
+    cluster.start_follower(A, 0);
+    assert_eq!(holds(&cluster, A), acknowledged, "precondition");
+    tokio::time::sleep(20 * lease).await;
+    cluster.start_follower(B, 0);
+    tokio::time::sleep(crate::lease_agent::BLIND_CAMPAIGN_FIRST + 20 * lease).await;
+    assert_eq!(
+        holds(&cluster, A),
+        acknowledged,
+        "A discards the last copy of acknowledged records, {is_newer}"
+    );
+    assert_eq!(cluster.led.lock().unwrap().last(), Some(&led), "{is_newer}");
+
+    cluster.kill(A).await;
+    if then == LastCopy::IsNamed {
+        cluster.start(A);
+        cluster.attest(A);
+    }
+    let next = cluster
+        .leader_after(led.fencing_epoch, 20 * lease)
+        .await
+        .unwrap_or_else(|| panic!("nobody leads soon after A {then:?}, {is_newer}"));
+    if then == LastCopy::IsNamed {
+        assert_eq!(next.node, A);
+        assert_eq!(holds(&cluster, A), acknowledged);
+    } else {
+        assert_eq!(next.node, C);
+        assert_eq!(holds(&cluster, C), of_c);
+    }
+}
+
+/// The same copy, and an operator attests it: A reaches the mark, so a plain word is
+/// enough for what its history leaves open. B answers, with one record more than was
+/// acknowledged, and gives no vote. Then B goes down, and C is back on a new disk. A
+/// leads soon. What it was refused for at last is what the operator's word is about, so
+/// it is no reason to wait for its next campaign, an hour later.
+#[tokio::test(start_paused = true)]
+async fn an_attested_copy_leads_as_soon_as_a_longer_replica_is_gone() {
+    let _clock = virtual_clock::follow();
+    let lease = CONFIG.lease_duration;
+    let mut cluster = Cluster::new();
+    let third = a_copy_from_before_its_records_were_replaced(&mut cluster, 1).await;
+    cluster.kill_and_replace_the_disk(C).await;
+    cluster.start_follower(B, 0);
+    assert_eq!(holds(&cluster, B).0, RECORDS + 1, "precondition");
+    cluster.start(A);
+    tokio::time::sleep(crate::lease_agent::BLIND_CAMPAIGN_FIRST + 20 * lease).await;
+    let refused = cluster.refused();
+    assert!(refused > 0, "precondition: A stood for election");
+    cluster.attest(A);
+    tokio::time::sleep(2 * crate::lease_agent::BLIND_CAMPAIGN_FIRST + 20 * lease).await;
+    assert!(cluster.refused() > refused, "precondition: A stood again");
+    assert_eq!(cluster.led.lock().unwrap().last(), Some(&third));
+    assert_eq!(holds(&cluster, B).0, RECORDS + 1, "B has discarded nothing");
+
+    cluster.kill(B).await;
+    cluster.start_follower(C, 0);
+    let next = cluster
+        .leader_after(third.fencing_epoch, 20 * lease)
+        .await
+        .expect("A reaches the mark, and has the operator's word and one answer");
+    assert_eq!(next.node, A);
+    assert_eq!(next.committed_offset, Some(RECORDS));
+}
+
+/// C has every acknowledged record. B's disk is gone, and A only follows, with a record
+/// more that nobody else has. So A does not vote, and an operator attests C. That helps
+/// only without A. Then A goes down and B is back on a new disk. C leads soon: that it has
+/// stood in vain until now does not make it wait for its next campaign, an hour later.
+#[tokio::test(start_paused = true)]
+async fn a_plain_attestation_helps_as_soon_as_a_longer_replica_is_gone() {
+    let _clock = virtual_clock::follow();
+    let lease = CONFIG.lease_duration;
+    let mut cluster = Cluster::new();
+    let led = cluster.led_first_by(A).await;
+    for node in [A, B, C] {
+        cluster.send(led, node, 0..RECORDS);
+    }
+    cluster.report(led, led.fencing_epoch, &[B, C]);
+    cluster.send(led, A, RECORDS..RECORDS + 1);
+    for node in [A, B, C] {
+        cluster.kill(node).await;
+    }
+    cluster.kill_and_replace_the_disk(B).await;
+    cluster.start_follower(A, 0);
+    cluster.start(C);
+    tokio::time::sleep(crate::lease_agent::BLIND_CAMPAIGN_FIRST + 20 * lease).await;
+    let refused = cluster.refused();
+    assert!(refused > 0, "precondition: C stood for election");
+    cluster.attest(C);
+    tokio::time::sleep(2 * crate::lease_agent::BLIND_CAMPAIGN_FIRST + 20 * lease).await;
+    assert!(cluster.refused() > refused, "precondition: C stood again");
+    assert_eq!(cluster.led.lock().unwrap().last(), Some(&led));
+
+    cluster.kill(A).await;
+    cluster.start_follower(B, 0);
+    let next = cluster
+        .leader_after(led.fencing_epoch, 20 * lease)
+        .await
+        .expect("C has every record, the operator's word and one answer");
+    assert_eq!(next.node, C);
+    assert_eq!(next.committed_offset, Some(RECORDS));
 }
 
 /// A and B acknowledged records that C does not have, and both disks are gone. The

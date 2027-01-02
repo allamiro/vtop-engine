@@ -4112,10 +4112,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// #555: only the lease-election pair has a clock to check, and the bound
-    /// is a quarter of the requested lease, never less than the floor.
+    /// #555: only a command that is judged by the time in it has a clock to check:
+    /// the lease-election pair, and the acceptance of a loss, which metadata refuses
+    /// while the range is led. The bound grows with the requested lease, and an
+    /// acceptance, which asks for none, has that of the longest.
     #[test]
-    fn only_the_lease_election_pair_has_a_clock_skew_to_check() {
+    fn only_a_command_that_is_judged_by_its_time_has_a_clock_skew_to_check() {
         const LEADER_NOW: i64 = 1_750_000_000_000;
         let mut checked = 0;
         for command in every_command() {
@@ -4141,12 +4143,18 @@ pub(crate) mod tests {
                     assert_eq!(skew.skew_ms, env.issued_at_ms - LEADER_NOW);
                     assert_eq!(skew.bound_ms, lease_skew_bound_ms(*lease_duration_ms));
                 }
-                _ => assert_eq!(skew, None, "{command:?} never reads issued_at_ms"),
+                MetadataCommand::AcceptLostRecords { env, .. } => {
+                    checked += 1;
+                    let skew = skew.expect("an acceptance is checked");
+                    assert_eq!(skew.skew_ms, env.issued_at_ms - LEADER_NOW);
+                    assert_eq!(skew.bound_ms, lease_skew_bound_ms(MAX_LEASE_DURATION_MS));
+                }
+                _ => assert_eq!(skew, None, "{command:?} is not judged by its time"),
             }
         }
         assert_eq!(
-            checked, 3,
-            "every command that computes a deadline is in the fixture"
+            checked, 4,
+            "every command that is judged by its time is in the fixture"
         );
     }
 
