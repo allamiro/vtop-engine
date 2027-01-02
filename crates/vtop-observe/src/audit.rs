@@ -278,6 +278,8 @@ impl Action {
                 "range_uuid",
                 "replica_node_uuid",
                 "operator",
+                "accepted_mark",
+                "accepted_mark_epoch",
                 "command",
                 "requested_by",
                 "requested_from",

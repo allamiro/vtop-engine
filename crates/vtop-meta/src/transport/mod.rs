@@ -35,10 +35,10 @@ pub mod wire;
 
 pub use admin::{
     predates_audit_tail_read, predates_backup_request, predates_cluster_change_request,
-    predates_cluster_versions_read, refuses_holder_release, refuses_lineage_verdicts,
-    refuses_promote_unproven, refuses_version_report, resolve_endpoint, stub_status,
-    AdminCandidate, AdminClient, AdminHandler, AdminServer, ClusterChangeDone, ClusterChangeFailed,
-    ClusterChangeSent, ProposalCaller,
+    predates_cluster_versions_read, predates_replica_positions_read, refuses_holder_release,
+    refuses_lineage_verdicts, refuses_promote_unproven, refuses_version_report, resolve_endpoint,
+    stub_status, AdminCandidate, AdminClient, AdminHandler, AdminServer, ClusterChangeDone,
+    ClusterChangeFailed, ClusterChangeSent, ProposalCaller,
 };
 pub use authz::{AdminAuthorizer, AdminIdentity, CommandClass, Refusal};
 pub use limit::{
@@ -65,7 +65,8 @@ pub use wire::{
     AdminReadAuditTailRequest, AdminReadAuditTailResponse, AdminReadClusterVersionsRequest,
     AdminReadClusterVersionsResponse, AdminReadGroupCursorRequest, AdminReadGroupCursorResponse,
     AdminReadPromotionAttestationRequest, AdminReadPromotionAttestationResponse,
-    AdminReadRangeLeaseRequest, AdminReadRangeLeaseResponse, AdminReadRangeReplicaSetRequest,
+    AdminReadRangeLeaseRequest, AdminReadRangeLeaseResponse, AdminReadRangeReplicaPositionsRequest,
+    AdminReadRangeReplicaPositionsResponse, AdminReadRangeReplicaSetRequest,
     AdminReadRangeReplicaSetResponse, AdminReadRangeTransitionsRequest,
     AdminReadRangeTransitionsResponse, AdminReadSegmentPlacementRequest,
     AdminReadSegmentPlacementResponse, AdminRebalanceIntentView, AdminSegmentView,
@@ -80,6 +81,7 @@ pub use wire::{
     KIND_ADMIN_READ_GROUP_CURSOR_REQ, KIND_ADMIN_READ_GROUP_CURSOR_RESP,
     KIND_ADMIN_READ_PROMOTION_ATTESTATION_REQ, KIND_ADMIN_READ_PROMOTION_ATTESTATION_RESP,
     KIND_ADMIN_READ_RANGE_LEASE_REQ, KIND_ADMIN_READ_RANGE_LEASE_RESP,
+    KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_REQ, KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_RESP,
     KIND_ADMIN_READ_RANGE_REPLICA_SET_REQ, KIND_ADMIN_READ_RANGE_REPLICA_SET_RESP,
     KIND_ADMIN_READ_RANGE_TRANSITIONS_REQ, KIND_ADMIN_READ_RANGE_TRANSITIONS_RESP,
     KIND_ADMIN_READ_SEGMENT_PLACEMENT_REQ, KIND_ADMIN_READ_SEGMENT_PLACEMENT_RESP,

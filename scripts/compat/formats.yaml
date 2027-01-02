@@ -442,7 +442,7 @@ formats:
     state: unfrozen
     constants:
       - {file: crates/vtop-meta/src/command.rs, name: BASELINE_FEATURE_LEVEL, value: '3'}
-      - {file: crates/vtop-meta/src/command.rs, name: SUPPORTED_FEATURE_LEVEL, value: '11'}
+      - {file: crates/vtop-meta/src/command.rs, name: SUPPORTED_FEATURE_LEVEL, value: '12'}
       - {file: crates/vtop-meta/src/command.rs, name: LINEAGE_VERDICTS_FEATURE_LEVEL, value: '6'}
       - {file: crates/vtop-meta/src/command.rs, name: NODE_VERSION_REPORTS_FEATURE_LEVEL, value: '7'}
       - {file: crates/vtop-meta/src/command.rs, name: PROMOTE_UNPROVEN_FEATURE_LEVEL, value: '8'}
@@ -452,6 +452,9 @@ formats:
       # No new kind or tag (#727): from 11 a range's old transition records are
       # folded, and a record that covers several epochs decodes in every release.
       - {file: crates/vtop-meta/src/command.rs, name: TRANSITION_FOLDING_FEATURE_LEVEL, value: '11'}
+      # Kinds 42 and 43, value tags 27 and 28, key category 24. No release writes
+      # them yet.
+      - {file: crates/vtop-meta/src/command.rs, name: REPLICA_POSITIONS_FEATURE_LEVEL, value: '12'}
       - {file: crates/vtop-meta/src/command.rs, name: COMMAND_KIND_SET_FEATURE_LEVEL, value: '36'}
       - {file: crates/vtop-meta/src/command.rs, name: COMMAND_KIND_REPORT_NODE_VERSION, value: '38'}
       - {file: crates/vtop-meta/src/versions.rs, name: FIRST_MEMBER_CHECKED_FEATURE_LEVEL, value: '8'}
@@ -500,6 +503,8 @@ formats:
           COMMAND_KIND_ATTEST_UNPROVEN_PROMOTION: 39
           COMMAND_KIND_ATTRIBUTED: 40
           COMMAND_KIND_RELEASE_RANGE_LEASE_AS_HOLDER: 41
+          COMMAND_KIND_RENEW_RANGE_LEASE_WITH_POSITIONS: 42
+          COMMAND_KIND_ACCEPT_LOST_RECORDS: 43
       # What kind 40 attributes (#706): a command (level 9), or a membership
       # intent (level 10), and the intent's operations.
       - file: crates/vtop-meta/src/command.rs
@@ -570,6 +575,8 @@ formats:
           VALUE_TAG_NODE_VERSION: 24
           VALUE_TAG_PROMOTION_ATTESTATION: 25
           VALUE_TAG_AUDIT_ENTRY: 26
+          VALUE_TAG_RANGE_REPLICA_POSITIONS: 27
+          VALUE_TAG_LOST_RECORDS_ATTESTATION: 28
       - file: crates/vtop-meta/src/keys.rs
         prefix: CATEGORY_
         tags:
@@ -596,6 +603,7 @@ formats:
           CATEGORY_NODE_VERSION: 21
           CATEGORY_PROMOTION_ATTESTATION: 22
           CATEGORY_AUDIT_ENTRY: 23
+          CATEGORY_RANGE_REPLICA_POSITIONS: 24
     fixtures: [crates/vtop-meta/tests/fixtures/meta]
     fuzz: [meta_decode, meta_storage_files]
     cells: [meta]

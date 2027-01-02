@@ -420,6 +420,7 @@ pub fn command_name(command: &MetadataCommand) -> &'static str {
         MetadataCommand::ReleaseRangeLeaseAsHolder { .. } => "ReleaseRangeLeaseAsHolder",
         MetadataCommand::AcquireRangeLease { .. } => "AcquireRangeLease",
         MetadataCommand::RenewRangeLease { .. } => "RenewRangeLease",
+        MetadataCommand::RenewRangeLeaseWithPositions { .. } => "RenewRangeLeaseWithPositions",
         MetadataCommand::ReportPromotionOutcome { .. } => "ReportPromotionOutcome",
         MetadataCommand::SplitRange { .. } => "SplitRange",
         MetadataCommand::RegisterSealedSegment { .. } => "RegisterSealedSegment",
@@ -451,6 +452,7 @@ pub fn command_name(command: &MetadataCommand) -> &'static str {
         MetadataCommand::SetFeatureLevel { .. } => "SetFeatureLevel",
         MetadataCommand::SetRangeReplicaSet { .. } => "SetRangeReplicaSet",
         MetadataCommand::AttestUnprovenPromotion { .. } => "AttestUnprovenPromotion",
+        MetadataCommand::AcceptLostRecords { .. } => "AcceptLostRecords",
         MetadataCommand::ReportNodeVersion { .. } => "ReportNodeVersion",
         MetadataCommand::Attributed { .. } => "Attributed",
         MetadataCommand::MembershipIntent { .. } => "MembershipIntent",
@@ -557,6 +559,27 @@ pub fn command_audit(command: &MetadataCommand) -> Option<CommandAudit> {
                 ("range_uuid", range_uuid.to_string()),
                 ("replica_node_uuid", replica_node_uuid.to_string()),
                 ("operator", operator.clone()),
+            ],
+        }),
+        MetadataCommand::AcceptLostRecords {
+            topic_uuid,
+            range_uuid,
+            replica_node_uuid,
+            operator,
+            accepted_mark,
+            ..
+        } => Some(CommandAudit {
+            action: AuditAction::PromotionAttest,
+            command: name,
+            target_kind: "range",
+            target_id: range_target(topic_uuid, range_uuid),
+            params: vec![
+                ("topic_uuid", topic_uuid.to_string()),
+                ("range_uuid", range_uuid.to_string()),
+                ("replica_node_uuid", replica_node_uuid.to_string()),
+                ("operator", operator.clone()),
+                ("accepted_mark", accepted_mark.offset.to_string()),
+                ("accepted_mark_epoch", accepted_mark.epoch.to_string()),
             ],
         }),
         MetadataCommand::RegisterNode { node_uuid, .. } => propose(
@@ -805,6 +828,7 @@ pub fn command_audit(command: &MetadataCommand) -> Option<CommandAudit> {
         // time. What a range keeps of its leases is its transitions.
         MetadataCommand::AcquireRangeLease { .. }
         | MetadataCommand::RenewRangeLease { .. }
+        | MetadataCommand::RenewRangeLeaseWithPositions { .. }
         | MetadataCommand::ReportPromotionOutcome { .. }
         | MetadataCommand::ReportNodeVersion { .. }
         | MetadataCommand::SplitRange { .. }
@@ -861,7 +885,7 @@ pub(crate) fn action_of(name: &str) -> AuditAction {
     match name {
         "SetFeatureLevel" => AuditAction::ClusterEnableFeatures,
         "CreateTopic" => AuditAction::ClusterCreateTopic,
-        "AttestUnprovenPromotion" => AuditAction::PromotionAttest,
+        "AttestUnprovenPromotion" | "AcceptLostRecords" => AuditAction::PromotionAttest,
         "MembershipIntent" => AuditAction::ClusterMembership,
         _ => AuditAction::ClusterPropose,
     }

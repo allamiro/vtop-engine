@@ -133,6 +133,11 @@ pub const KIND_ADMIN_READ_AUDIT_TAIL_RESP: u16 = 35;
 pub const KIND_ADMIN_BACKUP_REQ: u16 = 36;
 pub const KIND_ADMIN_BACKUP_RESP: u16 = 37;
 
+// What a range's replicas confirmed, as its leaders reported it
+// (`vtopctl meta replica-positions`, from v0.14.0).
+pub const KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_REQ: u16 = 38;
+pub const KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_RESP: u16 = 39;
+
 /// The longest path in a backup reply: what Linux takes for one.
 pub const MAX_BACKUP_PATH_BYTES: usize = 4096;
 
@@ -1394,10 +1399,14 @@ impl AdminReadPromotionAttestationResponse {
     pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
         let mut out = Vec::new();
         put_u8(&mut out, u8::from(self.range_found));
+        // One that accepts a loss has a presence byte of its own. A client of an
+        // older release refuses the reply, which it treats as no attestation.
+        // Read as the plain one, it would be used without the operator's word on
+        // the loss being looked at.
         match &self.attestation {
             None => put_u8(&mut out, 0),
             Some(attestation) => {
-                put_u8(&mut out, 1);
+                put_u8(&mut out, 1 + u8::from(attestation.accepted_mark.is_some()));
                 attestation.encode_into(&mut out)?;
             }
         }
@@ -1408,12 +1417,19 @@ impl AdminReadPromotionAttestationResponse {
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         let mut reader = Reader::new(bytes);
         let range_found = reader.flag("range found")?;
-        let attestation = if reader.flag("attestation presence")? {
-            Some(crate::command::PromotionAttestation::decode_from(
+        let presence = reader.u8("attestation presence")?;
+        let attestation = match presence {
+            0 => None,
+            1 | 2 => Some(crate::command::PromotionAttestation::decode_from(
                 &mut reader,
-            )?)
-        } else {
-            None
+                presence == 2,
+            )?),
+            _ => {
+                return Err(CodecError::InvalidValue {
+                    what: "attestation presence",
+                    reason: "must be 0, 1 or 2",
+                })
+            }
         };
         let response = Self {
             range_found,
@@ -1518,6 +1534,80 @@ impl AdminReadRangeReplicaSetResponse {
             range_found,
             replica_set,
             read_at_applied_index: reader.u64("read at applied index")?,
+        };
+        reader.finish()?;
+        Ok(response)
+    }
+}
+
+/// Which range's replica positions to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdminReadRangeReplicaPositionsRequest {
+    pub topic_uuid: Uuid,
+    pub range_uuid: Uuid,
+}
+
+impl AdminReadRangeReplicaPositionsRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_uuid(&mut out, self.topic_uuid);
+        put_uuid(&mut out, self.range_uuid);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut reader = Reader::new(bytes);
+        let request = Self {
+            topic_uuid: reader.uuid("topic uuid")?,
+            range_uuid: reader.uuid("range uuid")?,
+        };
+        reader.finish()?;
+        Ok(request)
+    }
+}
+
+/// Whether the range exists, what its leaders reported its replicas confirmed,
+/// if any did, and the applied index the read was served at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminReadRangeReplicaPositionsResponse {
+    pub range_found: bool,
+    /// The cluster's recorded level. Below
+    /// [`crate::REPLICA_POSITIONS_FEATURE_LEVEL`] no range can have positions,
+    /// and that is another answer than "none was reported yet".
+    pub feature_level: u32,
+    pub positions: Option<crate::positions::RangeReplicaPositionsRecord>,
+    pub read_at_applied_index: u64,
+}
+
+impl AdminReadRangeReplicaPositionsResponse {
+    pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        let mut out = Vec::new();
+        put_u8(&mut out, u8::from(self.range_found));
+        put_u32(&mut out, self.feature_level);
+        put_u8(&mut out, u8::from(self.positions.is_some()));
+        if let Some(positions) = &self.positions {
+            positions.encode_into(&mut out)?;
+        }
+        put_u64(&mut out, self.read_at_applied_index);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut reader = Reader::new(bytes);
+        let range_found = reader.flag("range found")?;
+        let feature_level = reader.u32("feature level")?;
+        let positions = if reader.flag("replica positions presence")? {
+            Some(crate::positions::RangeReplicaPositionsRecord::decode_from(
+                &mut reader,
+            )?)
+        } else {
+            None
+        };
+        let response = Self {
+            range_found,
+            feature_level,
+            positions,
+            read_at_applied_index: reader.u64("read-at applied index")?,
         };
         reader.finish()?;
         Ok(response)
@@ -3745,6 +3835,7 @@ mod tests {
                 replica_node_uuid: Uuid::from_u128(0x10),
                 operator: "oncall".to_owned(),
                 attested_at_ms: 1_700_000_000_000,
+                accepted_mark: None,
             }),
             read_at_applied_index: 10,
         };
@@ -3756,9 +3847,107 @@ mod tests {
         let mut bad_flag = none.encode().unwrap();
         bad_flag[1] = 7;
         assert!(AdminReadPromotionAttestationResponse::decode(&bad_flag).is_err());
-        let mut trailing = bytes;
+        let mut trailing = bytes.clone();
         trailing.push(0);
         assert!(AdminReadPromotionAttestationResponse::decode(&trailing).is_err());
+
+        // One that accepts lost records is the same reply with another presence
+        // byte and the mark behind the attestation. A release before it reads
+        // that byte as a flag and refuses the reply.
+        let mut lost = live.clone();
+        lost.attestation.as_mut().unwrap().accepted_mark = Some(crate::ConfirmedOffset {
+            offset: 4_096,
+            epoch: 7,
+        });
+        let lost_bytes = lost.encode().unwrap();
+        assert_eq!(
+            AdminReadPromotionAttestationResponse::decode(&lost_bytes).unwrap(),
+            lost
+        );
+        let attestation_end = bytes.len() - 8;
+        assert_eq!((bytes[1], lost_bytes[1]), (1, 2));
+        assert_eq!(
+            lost_bytes[2..attestation_end],
+            bytes[2..attestation_end],
+            "the attestation itself is written as before"
+        );
+        assert_eq!(
+            lost_bytes[attestation_end..attestation_end + 16],
+            [4_096u64.to_be_bytes(), 7u64.to_be_bytes()].concat()
+        );
+        assert!(Reader::new(&lost_bytes[1..])
+            .flag("attestation presence")
+            .is_err());
+    }
+
+    fn sample_positions() -> crate::positions::RangeReplicaPositionsRecord {
+        let at = |offset, epoch, confirmed_under| crate::positions::RecordedOffset {
+            offset,
+            epoch,
+            confirmed_under,
+        };
+        let of = |node, confirmed| crate::positions::RecordedPosition {
+            node_uuid: Uuid::from_u128(node),
+            confirmed,
+        };
+        crate::positions::RangeReplicaPositionsRecord {
+            reported_under: 7,
+            reported_at_ms: 1_700_000_000_000,
+            mark: at(500, 7, 7),
+            positions: vec![
+                of(10, at(500, 7, 7)),
+                of(11, at(500, 7, 7)),
+                of(12, at(320, 4, 5)),
+            ],
+        }
+    }
+
+    #[test]
+    fn range_replica_positions_read_round_trips_and_refuses_what_was_never_recorded() {
+        let request = AdminReadRangeReplicaPositionsRequest {
+            topic_uuid: Uuid::from_u128(1),
+            range_uuid: Uuid::from_u128(2),
+        };
+        let mut bytes = request.encode();
+        assert_eq!(
+            AdminReadRangeReplicaPositionsRequest::decode(&bytes).unwrap(),
+            request
+        );
+        bytes.push(0);
+        assert!(AdminReadRangeReplicaPositionsRequest::decode(&bytes).is_err());
+
+        let reported = AdminReadRangeReplicaPositionsResponse {
+            range_found: true,
+            feature_level: 12,
+            positions: Some(sample_positions()),
+            read_at_applied_index: 40,
+        };
+        let none = AdminReadRangeReplicaPositionsResponse {
+            positions: None,
+            ..reported.clone()
+        };
+        for response in [&reported, &none] {
+            let mut bytes = response.encode().unwrap();
+            assert_eq!(
+                &AdminReadRangeReplicaPositionsResponse::decode(&bytes).unwrap(),
+                response
+            );
+            bytes.push(0);
+            assert!(AdminReadRangeReplicaPositionsResponse::decode(&bytes).is_err());
+        }
+
+        // The state machine never leaves a position above the mark, so a reply
+        // that holds one is not its.
+        let mut above = reported.clone();
+        above.positions.as_mut().unwrap().positions[2]
+            .confirmed
+            .offset = 501;
+        assert!(AdminReadRangeReplicaPositionsResponse::decode(&above.encode().unwrap()).is_err());
+
+        let mut too_many = reported;
+        too_many.positions.as_mut().unwrap().positions =
+            vec![sample_positions().positions[0]; crate::positions::MAX_RECORDED_POSITIONS + 1];
+        assert!(too_many.encode().is_err());
     }
 
     #[test]
@@ -4350,6 +4539,25 @@ mod tests {
                 .encode(),
             ),
             (KIND_ADMIN_BACKUP_RESP, sample_backup().encode().unwrap()),
+            (
+                KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_REQ,
+                AdminReadRangeReplicaPositionsRequest {
+                    topic_uuid,
+                    range_uuid,
+                }
+                .encode(),
+            ),
+            (
+                KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_RESP,
+                AdminReadRangeReplicaPositionsResponse {
+                    range_found: true,
+                    feature_level: 12,
+                    positions: Some(sample_positions()),
+                    read_at_applied_index: 40,
+                }
+                .encode()
+                .unwrap(),
+            ),
         ];
         let bare = [
             KIND_ADMIN_PROPOSE_RESP,
@@ -4367,24 +4575,46 @@ mod tests {
         let mut intent = tail_record();
         intent.subject = crate::state::AuditSubject::MembershipIntent { operation: 2 };
         intent.outcome = crate::state::AttributedOutcome::Recorded;
-        let named = [(
-            "kind-35-intent",
-            KIND_ADMIN_READ_AUDIT_TAIL_RESP,
-            AdminReadAuditTailResponse {
-                feature_level: 10,
-                served_by: 1,
-                held: 1,
-                oldest_index: Some(7),
-                truncated: false,
-                read_at_applied_index: 9,
-                entries: vec![AdminAuditTailEntry::Known {
-                    apply_index: 7,
-                    record: intent,
-                }],
-            }
-            .encode()
-            .unwrap(),
-        )];
+        // An attestation that accepts lost records: the presence byte of its own.
+        let lost = AdminReadPromotionAttestationResponse {
+            range_found: true,
+            attestation: Some(crate::command::PromotionAttestation {
+                attestation_id: Uuid::from_u128(0x636),
+                replica_node_uuid: Uuid::from_u128(0x10),
+                operator: "oncall".to_owned(),
+                attested_at_ms: 1_700_000_000_000,
+                accepted_mark: Some(crate::ConfirmedOffset {
+                    offset: 4_096,
+                    epoch: 7,
+                }),
+            }),
+            read_at_applied_index: 10,
+        };
+        let named = [
+            (
+                "kind-32-lost-records",
+                KIND_ADMIN_READ_PROMOTION_ATTESTATION_RESP,
+                lost.encode().unwrap(),
+            ),
+            (
+                "kind-35-intent",
+                KIND_ADMIN_READ_AUDIT_TAIL_RESP,
+                AdminReadAuditTailResponse {
+                    feature_level: 10,
+                    served_by: 1,
+                    held: 1,
+                    oldest_index: Some(7),
+                    truncated: false,
+                    read_at_applied_index: 9,
+                    entries: vec![AdminAuditTailEntry::Known {
+                        apply_index: 7,
+                        record: intent,
+                    }],
+                }
+                .encode()
+                .unwrap(),
+            ),
+        ];
         let frame = |kind: u16, payload: Vec<u8>| VtpmFrame { kind, payload }.encode().unwrap();
         full.into_iter()
             .map(|(kind, payload)| (format!("kind-{kind:02}"), frame(kind, payload)))
@@ -4479,12 +4709,21 @@ mod tests {
                 }
                 KIND_ADMIN_BACKUP_REQ => AdminBackupRequest::decode(payload).map(drop),
                 KIND_ADMIN_BACKUP_RESP => AdminBackupResponse::decode(payload).map(drop),
+                KIND_ADMIN_READ_PROMOTION_ATTESTATION_RESP => {
+                    AdminReadPromotionAttestationResponse::decode(payload).map(drop)
+                }
+                KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_REQ => {
+                    AdminReadRangeReplicaPositionsRequest::decode(payload).map(drop)
+                }
+                KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_RESP => {
+                    AdminReadRangeReplicaPositionsResponse::decode(payload).map(drop)
+                }
                 other => panic!("{name}: kind {other} has no payload check here"),
             };
             decoded.unwrap_or_else(|error| panic!("{name}: {error}"));
         }
-        // The closed list of kinds: 1-6 (peer) and 10-37 (admin).
-        let expected: std::collections::BTreeSet<u16> = (1..=6).chain(10..=37).collect();
+        // The closed list of kinds: 1-6 (peer) and 10-39 (admin).
+        let expected: std::collections::BTreeSet<u16> = (1..=6).chain(10..=39).collect();
         assert_eq!(
             kinds, expected,
             "a VTPM kind has no seed; run write_fuzz_seeds"

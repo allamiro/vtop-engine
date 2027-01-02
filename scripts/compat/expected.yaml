@@ -151,19 +151,20 @@ exceptions:
   # membership intent) the raised directory also holds a raise above 9, and
   # v0.11.x and v0.12.x (level 9) refuse it at open as a newer feature level.
   # Level 11 (#727, old transition records folded) adds no encoding; the raise
-  # to it is refused the same way.
+  # to it is refused the same way. So is the raise to level 12 (from v0.14.0,
+  # replica positions) by v0.13.x: its two command kinds are not in this log.
   # Both refusals end "downgrade is not supported" in every release from
   # v0.8.0, and neither changes anything. The baseline directory, written
   # below level 9, still opens: meta.sh takes `refuse` for the raised
   # directory only.
   - cell: meta
     direction: forward
-    older_than: v0.13.0
+    older_than: v0.14.0
     expect: refuse
     message: downgrade is not supported
     why: >-
-      The raised directory is at feature level 11: a release before v0.11.0
-      cannot decode its kind-40 entries (a newer format), and v0.11.x and
-      v0.12.x stop at its raise above level 9 (a newer feature level). Each
-      refuses it at open, saying downgrade is not supported, and changes
-      nothing.
+      The raised directory is at feature level 12: a release before v0.11.0
+      cannot decode its kind-40 entries (a newer format), v0.11.x and v0.12.x
+      stop at its raise above level 9, and v0.13.x at its raise above level 11
+      (a newer feature level). Each refuses it at open, saying downgrade is not
+      supported, and changes nothing.

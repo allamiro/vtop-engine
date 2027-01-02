@@ -1902,6 +1902,14 @@ Short procedures now; expand into a full ops runbook before go-live.
   from the record leaves that node unable to lead. The node reports it as
   `vtop_broker_replica_set_mismatch` 1, which is normal while you work through
   these steps ([VtopReplicaSetMismatch](operate/runbooks.md#vtopreplicasetmismatch)).
+- **Read what metadata recorded of each replica (from v0.14.0):** `vtopctl meta
+  replica-positions --config meta-admin.yaml --topic-uuid T --range-uuid R`
+  shows up to where each replica of the range once confirmed records, and up to
+  where a majority did. It needs feature level 12 to have anything to show, and
+  no release reports these positions yet, so today it says that there are none.
+  No election uses them either: they protect nothing so far, and are no reason
+  to raise the level
+  ([Level 12](reference/compatibility.md#level-12-replica-positions)).
 - **Restore from DB backup:** restore Postgres PITR → verify object store →
   start the engine (recovery scan re-reconciles) → run the divergence checker.
 - **Promote a range whose lineage cannot be proven (#636) - LAST RESORT,

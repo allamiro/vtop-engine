@@ -9,8 +9,9 @@
 //! way the peer and admin servers dispatch it, the frames #706 adds included:
 //! the request-id membership request (kind 33), which any client on the admin
 //! port sends, and the audit-tail read (kinds 34 and 35), whose reply an admin
-//! client decodes from whichever node answers; and the backup request and its
-//! reply (kinds 36 and 37).
+//! client decodes from whichever node answers; the backup request and its
+//! reply (kinds 36 and 37); and the read of replica positions and its reply
+//! (kinds 38 and 39).
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -79,6 +80,10 @@ fn decode_payload(kind: u16, payload: &[u8]) {
         KIND_ADMIN_READ_AUDIT_TAIL_RESP => check_audit_tail(payload),
         KIND_ADMIN_BACKUP_REQ => drop(AdminBackupRequest::decode(payload)),
         KIND_ADMIN_BACKUP_RESP => drop(AdminBackupResponse::decode(payload)),
+        KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_REQ => {
+            drop(AdminReadRangeReplicaPositionsRequest::decode(payload))
+        }
+        KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_RESP => check_positions(payload),
         _ => {}
     }
 }
@@ -93,6 +98,20 @@ fn check_audit_tail(payload: &[u8]) {
         assert_eq!(
             encoded, payload,
             "an audit-tail reply re-encoded differently"
+        );
+    }
+}
+
+/// A reply with replica positions that decodes re-encodes to the same bytes:
+/// its decoder takes only what the state machine writes.
+fn check_positions(payload: &[u8]) {
+    if let Ok(response) = AdminReadRangeReplicaPositionsResponse::decode(payload) {
+        let encoded = response
+            .encode()
+            .expect("a reply with positions that decodes also encodes");
+        assert_eq!(
+            encoded, payload,
+            "a reply with positions re-encoded differently"
         );
     }
 }

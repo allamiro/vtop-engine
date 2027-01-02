@@ -20,7 +20,7 @@ use vtop_meta::raft::raise_term::{
 use vtop_meta::storage::hardstate::HardState;
 use vtop_meta::transport::{
     AdminAddLearnerRequest, AdminChangeMembershipRequest, AdminClusterChange, AdminInitRequest,
-    MAX_AUDIT_TAIL_PER_READ,
+    AdminReadRangeReplicaPositionsResponse, MAX_AUDIT_TAIL_PER_READ,
 };
 use vtop_meta::{
     resolve_endpoint, AdminCandidate, AdminClient, AdminStatusResponse, MetaNodeId,
@@ -315,6 +315,20 @@ pub enum MetaClusterCommand {
     /// "none recorded" means each node counts the set it is configured with,
     /// as before #553.
     ReplicaSet {
+        #[command(flatten)]
+        common: MetaCommonArgs,
+        #[arg(long)]
+        topic_uuid: Uuid,
+        #[arg(long)]
+        range_uuid: Uuid,
+    },
+    /// What each replica of a range confirmed, as the range's leaders reported
+    /// it to metadata (from v0.14.0, feature level 12), and the mark: every
+    /// record below it was confirmed by a majority. No release reports
+    /// positions yet, and no election uses them, so there is nothing to show
+    /// and nothing to do. A position says what a replica once confirmed, not
+    /// what it holds now.
+    ReplicaPositions {
         #[command(flatten)]
         common: MetaCommonArgs,
         #[arg(long)]
@@ -1861,6 +1875,35 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
                 Err(format!("range {range_uuid} not found"))
             }
         }
+        MetaCommand::Cluster(MetaClusterCommand::ReplicaPositions {
+            common,
+            topic_uuid,
+            range_uuid,
+        }) => {
+            let config = load_admin_config(&common.config)?;
+            let client = connect(&config)?;
+            let view = client
+                .read_range_replica_positions(topic_uuid, range_uuid)
+                .await
+                .map_err(|error| replica_positions_unreadable(&error))?;
+            note_redirects(&client);
+            if json {
+                let report = replica_positions_json(topic_uuid, range_uuid, &view);
+                println!(
+                    "{}",
+                    crate::report::pretty(&report).map_err(|error| error.to_string())?
+                );
+            } else {
+                for line in replica_positions_lines(range_uuid, &view) {
+                    println!("{line}");
+                }
+            }
+            if view.range_found {
+                Ok(())
+            } else {
+                Err(format!("range {range_uuid} not found"))
+            }
+        }
         MetaCommand::Cluster(MetaClusterCommand::SetReplicaSet {
             common,
             topic_uuid,
@@ -2433,6 +2476,97 @@ fn cluster_versions_unreadable(error: &vtop_meta::TransportError) -> String {
     } else {
         format!("the cluster's versions could not be read: {error}")
     }
+}
+
+/// Why a range's replica positions could not be read. A node that has no such
+/// read has no positions either, and it must not be shown as a range without any.
+fn replica_positions_unreadable(error: &vtop_meta::TransportError) -> String {
+    if vtop_meta::transport::predates_replica_positions_read(error) {
+        format!(
+            "every metadata node is of a release that has no replica positions: upgrade them to \
+             v0.14.0 or later ({error})"
+        )
+    } else {
+        format!("the range's replica positions could not be read: {error}")
+    }
+}
+
+fn recorded_offset_json(recorded: &vtop_meta::RecordedOffset) -> serde_json::Value {
+    serde_json::json!({
+        "offset": recorded.offset,
+        // 0 on the wire: the leader could not say.
+        "epoch": (recorded.epoch > 0).then_some(recorded.epoch),
+        "confirmed_under_epoch": recorded.confirmed_under,
+    })
+}
+
+fn replica_positions_json(
+    topic_uuid: Uuid,
+    range_uuid: Uuid,
+    view: &AdminReadRangeReplicaPositionsResponse,
+) -> serde_json::Value {
+    serde_json::json!({
+        "topic_uuid": topic_uuid,
+        "range_uuid": range_uuid,
+        "range_found": view.range_found,
+        "feature_level": view.feature_level,
+        "read_at_applied_index": view.read_at_applied_index,
+        "positions": view.positions.as_ref().map(|record| serde_json::json!({
+            "reported_under_epoch": record.reported_under,
+            "reported_at_ms": record.reported_at_ms,
+            "mark": recorded_offset_json(&record.mark),
+            "replicas": record.positions.iter().map(|position| {
+                let mut json = recorded_offset_json(&position.confirmed);
+                json["node_uuid"] = serde_json::json!(position.node_uuid);
+                json
+            }).collect::<Vec<_>>(),
+        })),
+    })
+}
+
+fn replica_positions_lines(
+    range_uuid: Uuid,
+    view: &AdminReadRangeReplicaPositionsResponse,
+) -> Vec<String> {
+    let read_at = format!("read at applied index {}", view.read_at_applied_index);
+    if !view.range_found {
+        return vec![format!("range {range_uuid} not found")];
+    }
+    let Some(record) = &view.positions else {
+        let needed = vtop_meta::REPLICA_POSITIONS_FEATURE_LEVEL;
+        let why = if view.feature_level < needed {
+            format!(
+                "the cluster is at feature level {}, and they need level {needed}",
+                view.feature_level
+            )
+        } else {
+            "no leader has reported any".to_owned()
+        };
+        return vec![format!("no replica positions recorded: {why}; {read_at}")];
+    };
+    let place = |recorded: &vtop_meta::RecordedOffset| {
+        let epoch = match recorded.epoch {
+            0 => "unknown".to_owned(),
+            epoch => epoch.to_string(),
+        };
+        format!(
+            "offset {} epoch {epoch} confirmed under epoch {}",
+            recorded.offset, recorded.confirmed_under
+        )
+    };
+    let mut lines = vec![format!(
+        "mark {}; last report under epoch {} at_ms={}; {read_at}",
+        place(&record.mark),
+        record.reported_under,
+        record.reported_at_ms
+    )];
+    lines.extend(
+        record
+            .positions
+            .iter()
+            .map(|position| format!("{} {}", position.node_uuid, place(&position.confirmed))),
+    );
+    lines
 }
 
 /// The client of an audited command. Its record says that nothing was sent when
@@ -3841,6 +3975,15 @@ pub fn audit_transitions(
                     && !promoted
             }
         };
+        // An operator gave up what was published before (from v0.14.0).
+        if let TransitionOutcome::Reported { outcome, .. } = &view.outcome {
+            if outcome
+                .attestation()
+                .is_some_and(|attestation| attestation.accepted_mark.is_some())
+            {
+                highest_published = None;
+            }
+        }
         let regressed_below = match &view.outcome {
             TransitionOutcome::Reported {
                 outcome:
@@ -4071,10 +4214,20 @@ fn outcome_text(view: &AdminTransitionView, record: &TransitionAudit) -> String 
                 let attested = attestation
                     .as_ref()
                     .map(|attestation| {
+                        let what = match attestation.accepted_mark {
+                            None => "answers of unproven lineage counted; records the holder did \
+                                     not hold may be lost"
+                                .to_owned(),
+                            Some(mark) => format!(
+                                "the operator accepted that acknowledged records are lost: every \
+                                 record below offset {} of epoch {} was confirmed by a majority, \
+                                 and the range began again from what this holder had",
+                                mark.offset, mark.epoch
+                            ),
+                        };
                         format!(
                             " ATTESTED attestation={} replica={} operator={:?} attested_at_ms={} \
-                             (answers of unproven lineage counted; records the holder did not \
-                             hold may be lost)",
+                             ({what})",
                             attestation.attestation_id,
                             attestation.replica_node_uuid,
                             attestation.operator,
@@ -4198,6 +4351,12 @@ fn transition_json(view: &AdminTransitionView, record: &TransitionAudit) -> serd
                     "replica_node_uuid": attestation.replica_node_uuid,
                     "operator": attestation.operator,
                     "attested_at_ms": attestation.attested_at_ms,
+                    // Null unless the operator also accepted that records up to
+                    // there are lost.
+                    "accepted_lost_mark": attestation.accepted_mark.map(|mark| serde_json::json!({
+                        "offset": mark.offset,
+                        "epoch": mark.epoch,
+                    })),
                 })),
                 "boundary_offset": boundary_offset,
                 "sealed_prefix_end": sealed_prefix_end,
@@ -4345,6 +4504,7 @@ mod tests {
                         replica_node_uuid: holder,
                         operator: "oncall".to_owned(),
                         attested_at_ms: 900,
+                        accepted_mark: None,
                     }),
                 },
                 reported_at_ms: 1_500,
@@ -4413,6 +4573,7 @@ mod tests {
                         replica_node_uuid: replica,
                         operator: "oncall".to_owned(),
                         attested_at_ms: 900,
+                        accepted_mark: None,
                     }),
                 },
                 reported_at_ms: 1_500,
@@ -4457,6 +4618,80 @@ mod tests {
         assert_eq!(audit.vote_disagreements, 1);
         assert!(!audit.records[0].vote.as_ref().unwrap().attestation_ok);
         assert!(audit.verdict().is_err());
+    }
+
+    /// A promotion for which an operator accepted that acknowledged records are
+    /// lost is told in those words. The range began again there, so the boundary
+    /// below the earlier ones is no finding, and a later one below it is. Without
+    /// the word the same chain is at fault.
+    #[test]
+    fn an_accepted_loss_is_shown_and_begins_the_published_boundaries_anew() {
+        let (topic, range) = (Uuid::from_u128(0x20), Uuid::from_u128(0x21));
+        let holder = Uuid::from_u128(1);
+        let agreed = |node: u128, offset: u64| vtop_meta::QuorumAnswer {
+            node_uuid: Uuid::from_u128(node),
+            offset,
+            lineage: Some(vtop_meta::AnswerLineage::Agreed),
+        };
+        let led = |epoch: u64, boundary: u64, accepted: bool| AdminTransitionView {
+            epoch_from: epoch - 1,
+            epoch_to: epoch,
+            holder_from: None,
+            holder_to: holder,
+            grant: GrantKind::Election,
+            granted_at_ms: 1_000,
+            granted_apply_index: 10,
+            outcome: TransitionOutcome::Reported {
+                outcome: PromotionOutcome::Established {
+                    boundary_offset: Some(boundary),
+                    sealed_prefix_end: None,
+                    quorum: vec![agreed(1, boundary), agreed(2, boundary)],
+                    votes: 2,
+                    required: 2,
+                    attestation: accepted.then(|| vtop_meta::PromotionAttestation {
+                        attestation_id: Uuid::from_u128(0x727),
+                        replica_node_uuid: holder,
+                        operator: "oncall".to_owned(),
+                        attested_at_ms: 900,
+                        accepted_mark: Some(vtop_meta::ConfirmedOffset {
+                            offset: 501,
+                            epoch: 1,
+                        }),
+                    }),
+                },
+                reported_at_ms: 1_500,
+                reported_apply_index: 12,
+            },
+            mac: None,
+        };
+        let audited = |views: &[AdminTransitionView]| {
+            let current = views.last().map(|view| view.epoch_to);
+            audit_transitions(views, None, topic, range, 1, current, Some(None)).unwrap()
+        };
+        let views = [led(1, 500, false), led(2, 399, true), led(3, 450, false)];
+        let audit = audited(&views);
+        assert!(audit.verdict().is_ok(), "{audit:?}");
+        assert_eq!((audit.attested, audit.boundary_regressions), (1, 0));
+        let line = transition_line(&views[1], &audit.records[1]);
+        for said in [
+            "ATTESTED",
+            "operator=\"oncall\"",
+            "the operator accepted that acknowledged records are lost",
+            "every record below offset 501 of epoch 1 was confirmed by a majority",
+        ] {
+            assert!(line.contains(said), "{said}: {line}");
+        }
+        assert!(!line.contains("unproven lineage"), "{line}");
+        let json = transition_json(&views[1], &audit.records[1]);
+        assert_eq!(
+            json["outcome"]["attestation"]["accepted_lost_mark"],
+            serde_json::json!({"offset": 501, "epoch": 1})
+        );
+
+        let without = [led(1, 500, false), led(2, 399, false)];
+        assert_eq!(audited(&without).boundary_regressions, 1);
+        let again = [led(1, 500, false), led(2, 399, true), led(3, 398, false)];
+        assert_eq!(audited(&again).boundary_regressions, 1);
     }
 
     /// #634: `enable-features` refuses a level while one live range member

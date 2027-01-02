@@ -2314,6 +2314,8 @@ struct AdminAttestationSource {
     range_uuid: Uuid,
     round: RoundClock,
     rpc_deadline: Duration,
+    /// The attestation that was told of last, so that it is told of once.
+    told: std::sync::Mutex<Option<Uuid>>,
 }
 
 #[async_trait::async_trait]
@@ -2327,7 +2329,33 @@ impl AttestationSource for AdminAttestationSource {
         )
         .await
         {
-            Ok(Ok(response)) => Ok(response.attestation),
+            // One that accepts the loss of acknowledged records is a word this
+            // build does not use yet: it does not compare a log with the mark the
+            // operator gave up. Counting answers under it as under a plain one
+            // would pass over that. Metadata honours it by itself when this
+            // node's promotion is recorded.
+            Ok(Ok(response)) => match response.attestation {
+                Some(attestation) if attestation.accepted_mark.is_some() => {
+                    let told = self
+                        .told
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .replace(attestation.attestation_id);
+                    if told != Some(attestation.attestation_id) {
+                        tracing::warn!(
+                            range = %self.range_uuid,
+                            attestation = %attestation.attestation_id,
+                            attested_replica = %attestation.replica_node_uuid,
+                            accepted_mark = ?attestation.accepted_mark,
+                            "an operator accepted that acknowledged records of this range are \
+                             lost. This release counts no answer of unproven lineage for it. \
+                             Metadata takes the word when the named replica is promoted"
+                        );
+                    }
+                    Ok(None)
+                }
+                attestation => Ok(attestation),
+            },
             Ok(Err(error)) => Err(format!("read promotion attestation: {error}")),
             Err(_) => Err(format!(
                 "read promotion attestation: no answer within {budget:?}"
@@ -4840,6 +4868,7 @@ impl LeaseAgent {
                     range_uuid,
                     round: round_clock.clone(),
                     rpc_deadline: config.renew_interval,
+                    told: std::sync::Mutex::new(None),
                 })),
                 refusals: Arc::new(PromotionRefusals::default()),
                 own_history_unproven: false,
@@ -9456,10 +9485,15 @@ mod tests {
         }
         async fn read_promotion_attestation(
             &self,
-            _topic_uuid: Uuid,
-            _range_uuid: Uuid,
+            topic_uuid: Uuid,
+            range_uuid: Uuid,
         ) -> TransportResult<AdminReadPromotionAttestationResponse> {
-            Err(unused())
+            let state = self.state.lock().unwrap();
+            Ok(AdminReadPromotionAttestationResponse {
+                range_found: true,
+                attestation: state.promotion_attestation(topic_uuid, range_uuid).cloned(),
+                read_at_applied_index: 1,
+            })
         }
         async fn read_range_transitions(
             &self,
@@ -9483,6 +9517,53 @@ mod tests {
                 read_at_applied_index: 1,
             })
         }
+    }
+
+    /// An operator's word that acknowledged records are lost is more than one
+    /// about lineage, and this build does not compare a log with what was given
+    /// up. So it counts no answer under it. A plain one it uses, as before.
+    #[tokio::test]
+    async fn an_accepted_loss_is_no_attestation_to_this_build() {
+        let level = vtop_meta::REPLICA_POSITIONS_FEATURE_LEVEL;
+        let admin = Arc::new(MetadataOf::new(level, &[MetadataOf::NODE]));
+        admin.grant(1, MetadataOf::NODE);
+        let source = AdminAttestationSource {
+            admin: Arc::clone(&admin) as Arc<dyn LeaseMetadata>,
+            topic_uuid: MetadataOf::TOPIC,
+            range_uuid: MetadataOf::RANGE,
+            round: RoundClock::default(),
+            rpc_deadline: Duration::from_secs(5),
+            told: std::sync::Mutex::new(None),
+        };
+        admin.accept(|env| MetadataCommand::AcceptLostRecords {
+            env,
+            topic_uuid: MetadataOf::TOPIC,
+            range_uuid: MetadataOf::RANGE,
+            replica_node_uuid: MetadataOf::NODE,
+            operator: "oncall".to_owned(),
+            accepted_mark: vtop_meta::ConfirmedOffset::default(),
+        });
+        assert_eq!(source.read().await, Ok(None));
+        assert_eq!(source.read().await, Ok(None));
+        let live = admin
+            .state
+            .lock()
+            .unwrap()
+            .promotion_attestation(MetadataOf::TOPIC, MetadataOf::RANGE)
+            .map(|live| live.attestation_id);
+        assert!(live.is_some());
+        assert_eq!(*source.told.lock().unwrap(), live, "the operator is told");
+
+        admin.accept(|env| MetadataCommand::AttestUnprovenPromotion {
+            env,
+            topic_uuid: MetadataOf::TOPIC,
+            range_uuid: MetadataOf::RANGE,
+            replica_node_uuid: MetadataOf::NODE,
+            operator: "oncall".to_owned(),
+        });
+        let plain = source.read().await.unwrap().unwrap();
+        assert_eq!(plain.replica_node_uuid, MetadataOf::NODE);
+        assert_eq!(plain.accepted_mark, None);
     }
 
     /// #727: a candidate reads the whole chain in every round it verifies a
@@ -11438,6 +11519,7 @@ mod tests {
             replica_node_uuid: Uuid::from_u128(node),
             operator: "oncall".to_owned(),
             attested_at_ms: 1_700_000_000_000,
+            accepted_mark: None,
         }
     }
 

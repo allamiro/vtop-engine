@@ -228,6 +228,10 @@ vtopctl meta register-sealed-segment --sealed-by-epoch value=<SEALED_BY_EPOCH> r
 vtopctl meta register-sealed-segment --segment-generation value=<SEGMENT_GENERATION> required
 vtopctl meta register-sealed-segment --segment-uuid value=<SEGMENT_UUID> required
 vtopctl meta register-sealed-segment --topic-uuid value=<TOPIC_UUID> required
+vtopctl meta replica-positions
+vtopctl meta replica-positions --config value=<CONFIG> required
+vtopctl meta replica-positions --range-uuid value=<RANGE_UUID> required
+vtopctl meta replica-positions --topic-uuid value=<TOPIC_UUID> required
 vtopctl meta replica-set
 vtopctl meta replica-set --config value=<CONFIG> required
 vtopctl meta replica-set --range-uuid value=<RANGE_UUID> required

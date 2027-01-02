@@ -4429,9 +4429,9 @@ fn map_metadata_error(error: &MetadataError) -> (ErrorCode, String) {
         MetadataError::GenerationMismatch { .. } => {
             (ErrorCode::CheckpointConflict, error.to_string())
         }
-        MetadataError::EpochMismatch { .. } | MetadataError::LineageMismatch { .. } => {
-            (ErrorCode::WrongLineage, error.to_string())
-        }
+        MetadataError::EpochMismatch { .. }
+        | MetadataError::LineageMismatch { .. }
+        | MetadataError::RecordsMissing { .. } => (ErrorCode::WrongLineage, error.to_string()),
         MetadataError::AlreadyExists | MetadataError::NotFound => {
             (ErrorCode::InvalidRequest, error.to_string())
         }

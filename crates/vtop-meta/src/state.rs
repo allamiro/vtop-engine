@@ -12,12 +12,12 @@
 //! dedup survives snapshot/restore identically on every replica.
 
 use crate::command::{
-    decode_promotion_outcome, encode_promotion_outcome, Attribution, MetadataCommand,
-    MetadataError, MetadataResponse, NodeState, PromotionAttestation, PromotionOutcome,
-    RangeAssignment, VerificationMethod, MAX_ASSIGNED_RANGES, MAX_ATTESTATION_OPERATOR_BYTES,
-    MAX_NODE_ADDR_BYTES, MAX_RELEASE_BYTES, MAX_TIER_BACKEND_ID_BYTES, MAX_TIER_OBJECT_URI_BYTES,
-    MAX_TIER_VERSION_ID_BYTES, MAX_TRANSITION_QUORUM, NODE_VERSION_REPORTS_FEATURE_LEVEL,
-    TRANSITION_FOLDING_FEATURE_LEVEL,
+    decode_promotion_outcome, encode_promotion_outcome, AnswerLineage, Attribution,
+    MetadataCommand, MetadataError, MetadataResponse, NodeState, PromotionAttestation,
+    PromotionOutcome, RangeAssignment, VerificationMethod, MAX_ASSIGNED_RANGES,
+    MAX_ATTESTATION_OPERATOR_BYTES, MAX_NODE_ADDR_BYTES, MAX_RELEASE_BYTES,
+    MAX_TIER_BACKEND_ID_BYTES, MAX_TIER_OBJECT_URI_BYTES, MAX_TIER_VERSION_ID_BYTES,
+    MAX_TRANSITION_QUORUM, NODE_VERSION_REPORTS_FEATURE_LEVEL, TRANSITION_FOLDING_FEATURE_LEVEL,
 };
 use crate::command::{
     encode_membership_intent, membership_operation_name, COMMAND_KIND_ATTRIBUTED, SUBJECT_COMMAND,
@@ -28,6 +28,7 @@ use crate::placement::{
     select_replicas, PlacementCandidate, DEFAULT_PLACEMENT_WEIGHT, MAX_FAILURE_DOMAIN_BYTES,
     MAX_REPLICAS, MAX_TRANSIENT_REPLICAS, MIN_PLACEMENT_WEIGHT,
 };
+use crate::positions::{ConfirmedOffset, PositionReport, RangeReplicaPositionsRecord};
 use crate::versions::{ClusterVersions, NodeVersionEntry, NodeVersionRecord};
 use crate::wire::{
     put_bounded_str, put_bytes32, put_i64, put_u16, put_u32, put_u64, put_u8, put_uuid, CodecError,
@@ -131,6 +132,13 @@ const VALUE_TAG_NODE_VERSION: u8 = 24;
 const VALUE_TAG_PROMOTION_ATTESTATION: u8 = 25;
 /// One entry of the tail of attributed commands (#706, feature level 9).
 const VALUE_TAG_AUDIT_ENTRY: u8 = 26;
+/// What a range's replicas confirmed; written only by a command gated at
+/// feature level 12.
+const VALUE_TAG_RANGE_REPLICA_POSITIONS: u8 = 27;
+/// An attestation whose operator also accepts lost records. Under the key of
+/// the plain one, since a range has one live attestation, and under a tag of
+/// its own, so that neither is ever read as the other.
+const VALUE_TAG_LOST_RECORDS_ATTESTATION: u8 = 28;
 
 const OUTCOME_APPLIED: u8 = 1;
 const OUTCOME_REJECTED: u8 = 2;
@@ -855,6 +863,7 @@ pub enum MetaValue {
     NodeVersion(NodeVersionRecord),
     PromotionAttestation(PromotionAttestation),
     AuditEntry(AuditEntryRecord),
+    RangeReplicaPositions(RangeReplicaPositionsRecord),
 }
 
 impl MetaValue {
@@ -1175,7 +1184,13 @@ impl MetaValue {
                 encode_replica_nodes(&mut out, &set.members)?;
             }
             MetaValue::PromotionAttestation(attestation) => {
-                put_u8(&mut out, VALUE_TAG_PROMOTION_ATTESTATION);
+                put_u8(
+                    &mut out,
+                    match attestation.accepted_mark {
+                        None => VALUE_TAG_PROMOTION_ATTESTATION,
+                        Some(_) => VALUE_TAG_LOST_RECORDS_ATTESTATION,
+                    },
+                );
                 attestation.encode_into(&mut out)?;
             }
             MetaValue::NodeVersion(report) => {
@@ -1187,6 +1202,10 @@ impl MetaValue {
             MetaValue::AuditEntry(entry) => {
                 put_u8(&mut out, VALUE_TAG_AUDIT_ENTRY);
                 entry.encode_into(&mut out)?;
+            }
+            MetaValue::RangeReplicaPositions(record) => {
+                put_u8(&mut out, VALUE_TAG_RANGE_REPLICA_POSITIONS);
+                record.encode_into(&mut out)?;
             }
         }
         Ok(out)
@@ -1569,20 +1588,14 @@ impl MetaValue {
                 })
             }
             VALUE_TAG_PROMOTION_ATTESTATION => {
-                let attestation = PromotionAttestation::decode_from(&mut reader)?;
-                // Apply refuses a blank operator, so a record holding one was
-                // not written by it (#636 review), as with NodeVersion below.
-                // Only the stored record is checked: a logged command
-                // carrying one must still decode on replay, and apply
-                // refuses it there. Safe because the tag is new at level 8.
-                if attestation.operator.trim().is_empty() {
-                    return Err(CodecError::InvalidValue {
-                        what: "promotion attestation",
-                        reason: "names no operator",
-                    });
-                }
-                MetaValue::PromotionAttestation(attestation)
+                MetaValue::PromotionAttestation(decode_stored_attestation(&mut reader, false)?)
             }
+            VALUE_TAG_LOST_RECORDS_ATTESTATION => {
+                MetaValue::PromotionAttestation(decode_stored_attestation(&mut reader, true)?)
+            }
+            VALUE_TAG_RANGE_REPLICA_POSITIONS => MetaValue::RangeReplicaPositions(
+                RangeReplicaPositionsRecord::decode_from(&mut reader)?,
+            ),
             VALUE_TAG_NODE_VERSION => {
                 let report = NodeVersionRecord {
                     release: reader.bounded_str(MAX_RELEASE_BYTES, "release")?,
@@ -1618,6 +1631,48 @@ impl MetaValue {
         reader.finish()?;
         Ok(value)
     }
+}
+
+/// Where the log of `holder` ended that it filed as a whole under the epoch of
+/// this promotion, if it did. It wrote none of those records.
+///
+/// Only a holder without an epoch history does that, and only under an
+/// attestation (`seed_attested_history` leaves a history as it is). Its own
+/// answer says so: it is the one that cannot prove its lineage. One with a
+/// history keeps the epochs that were recorded, whichever other answers the
+/// attestation made count.
+fn filed_as_a_whole(outcome: &PromotionOutcome, holder: Uuid) -> Option<u64> {
+    let PromotionOutcome::Established {
+        quorum,
+        attestation: Some(_),
+        ..
+    } = outcome
+    else {
+        return None;
+    };
+    quorum
+        .iter()
+        .find(|answer| answer.node_uuid == holder)
+        .filter(|answer| !answer.lineage.is_some_and(AnswerLineage::is_provable))
+        .map(|answer| answer.offset)
+}
+
+/// Apply refuses a blank operator, so a record holding one was not written by
+/// it (#636 review), as with a node's version report. Only the stored record is
+/// checked: a logged command carrying one must still decode on replay, and apply
+/// refuses it there. Safe because the tags are new at levels 8 and 12.
+fn decode_stored_attestation(
+    reader: &mut Reader<'_>,
+    accepts_a_loss: bool,
+) -> Result<PromotionAttestation, CodecError> {
+    let attestation = PromotionAttestation::decode_from(reader, accepts_a_loss)?;
+    if attestation.operator.trim().is_empty() {
+        return Err(CodecError::InvalidValue {
+            what: "promotion attestation",
+            reason: "names no operator",
+        });
+    }
+    Ok(attestation)
 }
 
 fn node_state_tag(state: NodeState) -> u8 {
@@ -1759,10 +1814,28 @@ impl MetaStateMachine {
         }
     }
 
+    /// What the range's replicas confirmed, if a leader ever reported it.
+    pub fn range_replica_positions(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> Option<&RangeReplicaPositionsRecord> {
+        match self.record(&MetaKey::RangeReplicaPositions {
+            topic_uuid,
+            range_uuid,
+        }) {
+            Some(MetaValue::RangeReplicaPositions(record)) => Some(record),
+            _ => None,
+        }
+    }
+
     /// Record an operator's attestation that `replica_node_uuid`'s log may
     /// become the range's canonical history unproven (#636). Nothing is
     /// promoted here: the attestation only lets the replica it names count
-    /// Unknown answers at ITS next promotion, which uses it up.
+    /// Unknown answers at ITS next promotion, which uses it up. With
+    /// `accepted_mark`, that promotion may also lack records a majority
+    /// confirmed.
+    #[allow(clippy::too_many_arguments)]
     fn attest_unproven_promotion(
         &mut self,
         request_id: Uuid,
@@ -1771,6 +1844,7 @@ impl MetaStateMachine {
         range_uuid: Uuid,
         replica_node_uuid: Uuid,
         operator: &str,
+        accepted_mark: Option<ConfirmedOffset>,
     ) -> MetadataResponse {
         let Some(MetaValue::Range(range)) = self.record(&MetaKey::Range {
             topic_uuid,
@@ -1803,6 +1877,24 @@ impl MetaStateMachine {
                 )));
             }
         }
+        // An operator accepts the loss that was shown, not a greater one.
+        if let Some(accepted) = accepted_mark {
+            let recorded = self.recorded_mark(topic_uuid, range_uuid);
+            if accepted != recorded {
+                return reject(MetadataError::invalid_transition(format!(
+                    "the loss of records up to offset {} of epoch {} was accepted, but the \
+                     range's recorded mark is {} of epoch {}; read it again and decide on that",
+                    accepted.offset, accepted.epoch, recorded.offset, recorded.epoch
+                )));
+            }
+        }
+        let attestation = PromotionAttestation {
+            attestation_id: request_id,
+            replica_node_uuid,
+            operator: operator.to_owned(),
+            attested_at_ms: issued_at_ms,
+            accepted_mark,
+        };
         // The newest statement replaces a live one: an operator who named
         // the wrong replica corrects it by naming the right one.
         self.records.insert(
@@ -1811,16 +1903,22 @@ impl MetaStateMachine {
                 range_uuid,
             }
             .encode(),
-            MetaValue::PromotionAttestation(PromotionAttestation {
-                attestation_id: request_id,
-                replica_node_uuid,
-                operator: operator.to_owned(),
-                attested_at_ms: issued_at_ms,
-            }),
+            MetaValue::PromotionAttestation(attestation),
         );
         MetadataResponse::Ack {
             generation: fencing_epoch,
         }
+    }
+
+    /// The range's recorded mark; offset and epoch 0 when none is recorded.
+    fn recorded_mark(&self, topic_uuid: Uuid, range_uuid: Uuid) -> ConfirmedOffset {
+        self.range_replica_positions(topic_uuid, range_uuid).map_or(
+            ConfirmedOffset::default(),
+            |record| ConfirmedOffset {
+                offset: record.mark.offset,
+                epoch: record.mark.epoch,
+            },
+        )
     }
 
     fn set_range_replica_set(
@@ -1919,6 +2017,23 @@ impl MetaStateMachine {
         };
         if range.lease.take().is_some() {
             range.generation += 1;
+        }
+        // A member that leaves takes its position with it. If it comes back it is
+        // a new member, whose disk may be a new one, and what it confirmed once
+        // says nothing about it. The mark stays: it is the range's, and the new
+        // set holds what the old one acknowledged. A renewal of the old leader
+        // that is still under way finds no lease, so it cannot put the position
+        // back.
+        if let Some(MetaValue::RangeReplicaPositions(record)) = self.records.get_mut(
+            &MetaKey::RangeReplicaPositions {
+                topic_uuid,
+                range_uuid,
+            }
+            .encode(),
+        ) {
+            record
+                .positions
+                .retain(|position| sorted.contains(&position.node_uuid));
         }
         let generation = actual_generation + 1;
         self.records.insert(
@@ -2631,6 +2746,33 @@ impl MetaStateMachine {
                 *holder_node_uuid,
                 *expected_fencing_epoch,
                 *lease_duration_ms,
+                None,
+            ),
+            MetadataCommand::RenewRangeLeaseWithPositions {
+                env,
+                topic_uuid,
+                range_uuid,
+                holder_node_uuid,
+                expected_fencing_epoch,
+                lease_duration_ms,
+                holder_log_end,
+                mark,
+                followers,
+            } => self.renew_range_lease(
+                env.issued_at_ms,
+                *topic_uuid,
+                *range_uuid,
+                *holder_node_uuid,
+                *expected_fencing_epoch,
+                *lease_duration_ms,
+                Some(PositionReport {
+                    holder_node_uuid: *holder_node_uuid,
+                    fencing_epoch: *expected_fencing_epoch,
+                    issued_at_ms: env.issued_at_ms,
+                    holder_log_end: *holder_log_end,
+                    mark: *mark,
+                    followers,
+                }),
             ),
             MetadataCommand::ReleaseRangeLease {
                 topic_uuid,
@@ -2697,6 +2839,23 @@ impl MetaStateMachine {
                 *range_uuid,
                 *replica_node_uuid,
                 operator,
+                None,
+            ),
+            MetadataCommand::AcceptLostRecords {
+                env,
+                topic_uuid,
+                range_uuid,
+                replica_node_uuid,
+                operator,
+                accepted_mark,
+            } => self.attest_unproven_promotion(
+                env.request_id,
+                env.issued_at_ms,
+                *topic_uuid,
+                *range_uuid,
+                *replica_node_uuid,
+                operator,
+                Some(*accepted_mark),
             ),
             MetadataCommand::SplitRange {
                 env,
@@ -3635,10 +3794,7 @@ impl MetaStateMachine {
             range_uuid,
         }
         .encode();
-        let live = match self.records.get(&attestation_key) {
-            Some(MetaValue::PromotionAttestation(attestation)) => Some(attestation),
-            _ => None,
-        };
+        let live = self.promotion_attestation(topic_uuid, range_uuid);
         // THE OVERRIDE IS SINGLE-USE AND CHECKED HERE (#636). A promotion
         // that counted Unknown answers is recorded only if the attestation
         // it names is the range's live one, and names this holder. The
@@ -3671,12 +3827,71 @@ impl MetaStateMachine {
                 )));
             }
         }
+        // AN ACCEPTED LOSS IS THE HOLDER'S WHETHER ITS REPORT NAMES IT OR NOT. A
+        // promotion without a quorum has no room for an attestation, and one
+        // that proved its lineage did not ask for one. Each would otherwise use
+        // the operator's word up, keep the old mark, and be refused at its first
+        // renewal, at every grant from then on.
+        let confirmed = self.recorded_mark(topic_uuid, range_uuid).offset;
+        let accepted = live
+            .filter(|live| current && live.replica_node_uuid == holder_node_uuid)
+            .and_then(|live| Some((live, live.accepted_mark?)));
+        let accepted_loss = accepted
+            .filter(|(_, mark)| mark.offset >= confirmed)
+            .map(|(live, _)| live.clone());
+        // A PROMOTION MUST HOLD WHAT A MAJORITY CONFIRMED, as far as metadata
+        // knows it: against the mark as it is when the promotion is recorded,
+        // and for a candidate of any build. Only an operator's word that the
+        // records are lost sets it aside, and that word is about the mark the
+        // operator saw. A promotion without a quorum states no offset, so its
+        // holder is judged at its first renewal with positions.
+        if let (true, None, PromotionOutcome::Established { quorum, .. }) =
+            (current, &accepted_loss, outcome)
+        {
+            let held = quorum
+                .iter()
+                .find(|answer| answer.node_uuid == holder_node_uuid)
+                .map(|answer| answer.offset);
+            let too_old = accepted.filter(|_| {
+                outcome.attestation().is_some() || held.is_some_and(|at| at < confirmed)
+            });
+            if let Some((_, mark)) = too_old {
+                return reject(MetadataError::invalid_transition(format!(
+                    "the live attestation accepts the loss of records up to offset {}, and a \
+                     majority has confirmed up to {confirmed} since; record a new one if those \
+                     are lost as well",
+                    mark.offset
+                )));
+            }
+            match held {
+                Some(held) if held < confirmed => {
+                    return reject(MetadataError::RecordsMissing { held, confirmed });
+                }
+                None if confirmed > 0 && !quorum.is_empty() => {
+                    return reject(MetadataError::invalid_transition(format!(
+                        "the promotion names a quorum without the answer of its holder \
+                         {holder_node_uuid}, and a majority has confirmed up to {confirmed}: \
+                         nothing shows that the holder has those records"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        // Every later leader tells of these records what it got from this one. An
+        // epoch recorded before is then another name for the same records, and
+        // would one day set aside a replica that has them.
+        let epochs_end = current
+            && accepted_loss.is_none()
+            && filed_as_a_whole(outcome, holder_node_uuid).is_some();
         let established = matches!(outcome, PromotionOutcome::Established { .. });
         let Some(MetaValue::RangeTransition(transition)) = self.records.get_mut(&key) else {
             unreachable!("the transition was read above and apply is single-threaded");
         };
         let reported = TransitionOutcome::Reported {
-            outcome: outcome.clone(),
+            outcome: match &accepted_loss {
+                Some(accepted) => outcome.with_accepted_loss(accepted),
+                None => outcome.clone(),
+            },
             reported_at_ms: now_ms,
             reported_apply_index: apply_index,
         };
@@ -3715,6 +3930,23 @@ impl MetaStateMachine {
         // unasked. A report for a past epoch retires nothing (#656 review).
         if established && current {
             self.records.remove(&attestation_key);
+            let positions_key = MetaKey::RangeReplicaPositions {
+                topic_uuid,
+                range_uuid,
+            }
+            .encode();
+            if accepted_loss.is_some() {
+                // The range begins again from what this holder has. The old
+                // mark would refuse it at its first renewal, and the old
+                // positions would set every other replica aside.
+                self.records.remove(&positions_key);
+            } else if epochs_end {
+                if let Some(MetaValue::RangeReplicaPositions(record)) =
+                    self.records.get_mut(&positions_key)
+                {
+                    record.forget_epochs();
+                }
+            }
         }
         MetadataResponse::TransitionRecorded { fencing_epoch }
     }
@@ -3868,7 +4100,10 @@ impl MetaStateMachine {
     }
 
     /// Extend the current holder's deadline without minting a new epoch
-    /// (#223), so a live leader keeps serving across renewals.
+    /// (#223), so a live leader keeps serving across renewals. With a `report`,
+    /// what the range's replicas confirmed is recorded in the same step, or
+    /// neither is.
+    #[allow(clippy::too_many_arguments)]
     fn renew_range_lease(
         &mut self,
         now_ms: i64,
@@ -3877,6 +4112,7 @@ impl MetaStateMachine {
         holder_node_uuid: Uuid,
         expected_fencing_epoch: u64,
         lease_duration_ms: u64,
+        report: Option<PositionReport<'_>>,
     ) -> MetadataResponse {
         if lease_duration_ms == 0 {
             return reject(MetadataError::invalid_transition(
@@ -3955,6 +4191,13 @@ impl MetaStateMachine {
             }
             Some(_) => unreachable!("node keys only ever hold node records"),
         }
+        let positions = match report
+            .map(|report| self.positions_after(topic_uuid, range_uuid, &report))
+            .transpose()
+        {
+            Ok(positions) => positions.flatten(),
+            Err(error) => return reject(error),
+        };
         // Never shorten: a renewal that arrived out of order behind a longer
         // one must not pull the deadline back in and trigger an election.
         let extended = current_deadline.max(expires_at_ms);
@@ -3972,9 +4215,64 @@ impl MetaStateMachine {
         // silently invalidate the leader's own in-flight range CAS operations
         // (a `RegisterSealedSegment` prepared before the renewal landed would
         // be refused with a GenerationMismatch it could never anticipate).
+        if let Some(positions) = positions {
+            self.records.insert(
+                MetaKey::RangeReplicaPositions {
+                    topic_uuid,
+                    range_uuid,
+                }
+                .encode(),
+                MetaValue::RangeReplicaPositions(positions),
+            );
+        }
         MetadataResponse::LeaseGranted {
             fencing_epoch: expected_fencing_epoch,
         }
+    }
+
+    /// The range's positions after a renewal that reports some, or why it is
+    /// refused. `None` while nothing of the range was ever confirmed.
+    fn positions_after(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+        report: &PositionReport<'_>,
+    ) -> Result<Option<RangeReplicaPositionsRecord>, MetadataError> {
+        // Before its promotion is recorded, a holder has shown nobody that its
+        // log is the range's. A leader serves only after that, so this refuses
+        // no renewal of one.
+        //
+        // A promotion without a quorum is one too: the range has one replica,
+        // and its mark is what that one has synced. It may report. Metadata never
+        // saw where its log ends, so here is where a lone replica whose disk went
+        // back is found, and `AcceptLostRecords` is its way on.
+        let Some(MetaValue::RangeTransition(RangeTransitionRecord {
+            outcome:
+                TransitionOutcome::Reported {
+                    outcome: outcome @ PromotionOutcome::Established { .. },
+                    ..
+                },
+            ..
+        })) = self.record(&MetaKey::RangeTransition {
+            topic_uuid,
+            range_uuid,
+            fencing_epoch: report.fencing_epoch,
+        })
+        else {
+            return Err(MetadataError::invalid_transition(format!(
+                "epoch {} has no established promotion on record; until it has, its holder \
+                 renews without positions",
+                report.fencing_epoch
+            )));
+        };
+        let filed_below = filed_as_a_whole(outcome, report.holder_node_uuid).unwrap_or(0);
+        RangeReplicaPositionsRecord::after_renewal(
+            self.range_replica_positions(topic_uuid, range_uuid),
+            self.range_replica_set(topic_uuid, range_uuid)
+                .map(|set| set.members.as_slice()),
+            filed_below,
+            report,
+        )
     }
 
     /// Clear a range's lease. `holder` is the node a holder's own release
@@ -6876,6 +7174,10 @@ fn key_matches_value(key: &MetaKey, value: &MetaValue) -> bool {
                 MetaKey::PromotionAttestation { .. },
                 MetaValue::PromotionAttestation(_)
             )
+            | (
+                MetaKey::RangeReplicaPositions { .. },
+                MetaValue::RangeReplicaPositions(_)
+            )
             | (MetaKey::NodeVersion { .. }, MetaValue::NodeVersion(_))
             | (MetaKey::AuditEntry { .. }, MetaValue::AuditEntry(_))
     )
@@ -7930,6 +8232,7 @@ mod tests {
                 replica_node_uuid: second,
                 operator: "oncall".to_owned(),
                 attested_at_ms: 1_700_000_000_000 + index as i64,
+                accepted_mark: None,
             })
         );
         // The operator named the wrong replica: the newer one stands.
@@ -7996,6 +8299,7 @@ mod tests {
             replica_node_uuid: first,
             operator: "nobody".to_owned(),
             attested_at_ms: 0,
+            accepted_mark: None,
         };
 
         // No attestation at all: refused.
@@ -11663,19 +11967,44 @@ mod tests {
             replica_node_uuid: Uuid::from_u128(u128::MAX - 1),
             operator: "o".repeat(MAX_ATTESTATION_OPERATOR_BYTES),
             attested_at_ms: i64::MAX,
+            accepted_mark: None,
+        }
+    }
+
+    fn largest_replica_positions() -> RangeReplicaPositionsRecord {
+        let mark = crate::positions::RecordedOffset {
+            offset: u64::MAX,
+            epoch: u64::MAX,
+            confirmed_under: u64::MAX,
+        };
+        RangeReplicaPositionsRecord {
+            reported_under: u64::MAX,
+            reported_at_ms: i64::MAX,
+            mark,
+            positions: (0..crate::positions::MAX_RECORDED_POSITIONS as u128)
+                .map(|node| crate::positions::RecordedPosition {
+                    node_uuid: Uuid::from_u128(node),
+                    confirmed: mark,
+                })
+                .collect(),
         }
     }
 
     /// The largest transition an attested promotion records (#636): the
     /// largest verdict-carrying outcome plus the attestation it used.
-    fn largest_attested_transition() -> RangeTransitionRecord {
+    fn largest_attested_transition(
+        accepted_mark: Option<ConfirmedOffset>,
+    ) -> RangeTransitionRecord {
         let mut record = largest_transition(true);
         if let TransitionOutcome::Reported {
             outcome: PromotionOutcome::Established { attestation, .. },
             ..
         } = &mut record.outcome
         {
-            *attestation = Some(largest_attestation());
+            *attestation = Some(PromotionAttestation {
+                accepted_mark,
+                ..largest_attestation()
+            });
         }
         record
     }
@@ -11700,7 +12029,7 @@ mod tests {
     /// Every [`MetaValue`] kind, numbered by an exhaustive match: a new
     /// kind does not compile until it is numbered here, and is then missing
     /// from the largest-record test below until a record is added for it.
-    const META_VALUE_KINDS: usize = 22;
+    const META_VALUE_KINDS: usize = 23;
     fn meta_value_kind(value: &MetaValue) -> usize {
         match value {
             MetaValue::Node(_) => 0,
@@ -11725,6 +12054,7 @@ mod tests {
             MetaValue::NodeVersion(_) => 19,
             MetaValue::PromotionAttestation(_) => 20,
             MetaValue::AuditEntry(_) => 21,
+            MetaValue::RangeReplicaPositions(_) => 22,
         }
     }
 
@@ -11973,8 +12303,18 @@ mod tests {
             // record above with outcome tag 4 instead of 3, plus the
             // attestation - id 16 + replica 16 + operator (2 + 128) + at 8.
             (
-                MetaValue::RangeTransition(largest_attested_transition()),
+                MetaValue::RangeTransition(largest_attested_transition(None)),
                 1339,
+                false,
+            ),
+            // The same with outcome tag 5: the accepted mark 16 on top (feature
+            // level 12).
+            (
+                MetaValue::RangeTransition(largest_attested_transition(Some(ConfirmedOffset {
+                    offset: u64::MAX,
+                    epoch: u64::MAX,
+                }))),
+                1355,
                 false,
             ),
             // tag 1 + the attestation 170 (#636, feature level 8).
@@ -11988,6 +12328,26 @@ mod tests {
             // recorded-at 8) + subject tag 1 + subject kind 2 + digest 32 +
             // a rejected outcome (1 + 2): 227 bytes (#706, feature level 9).
             (MetaValue::AuditEntry(largest_audit_entry()), 227, false),
+            // tag 1 + reported under 8 + at 8 + the mark 24 + count 2 + 32
+            // positions of node 16 and 24 (feature level 12).
+            (
+                MetaValue::RangeReplicaPositions(largest_replica_positions()),
+                1323,
+                false,
+            ),
+            // The attestation of 171 bytes and the accepted mark 16 (feature
+            // level 12).
+            (
+                MetaValue::PromotionAttestation(PromotionAttestation {
+                    accepted_mark: Some(ConfirmedOffset {
+                        offset: u64::MAX,
+                        epoch: u64::MAX,
+                    }),
+                    ..largest_attestation()
+                }),
+                187,
+                false,
+            ),
         ]
     }
 
@@ -12046,6 +12406,7 @@ mod tests {
                     replica_node_uuid: Uuid::from_u128(4),
                     operator: operator.to_owned(),
                     attested_at_ms: 1,
+                    accepted_mark: None,
                 }),
             );
             let refused = machine.encode_snapshot();

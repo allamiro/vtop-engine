@@ -11,10 +11,11 @@
 //!
 //! `issued_at_ms` is advisory for every command EXCEPT the lease-election pair
 //! ([`MetadataCommand::AcquireRangeLease`] and
-//! [`MetadataCommand::RenewRangeLease`], #223), where it is the time the
-//! deadline is computed from AND the time an incumbent's lease is judged live
-//! against. Apply stays deterministic either way — the value is data in the
-//! replicated log, so every replica derives the same expiry.
+//! [`MetadataCommand::RenewRangeLease`], with or without positions, #223),
+//! where it is the time the deadline is computed from AND the time an
+//! incumbent's lease is judged live against. Apply stays deterministic either
+//! way — the value is data in the replicated log, so every replica derives the
+//! same expiry.
 //!
 //! That value comes from the PROPOSER's wall clock, which used to be trusted
 //! without limit: one data node with a bad clock could steal live leases
@@ -40,6 +41,7 @@
 
 use crate::keys::{MAX_GROUP_NAME_BYTES, MAX_TOPIC_NAME_BYTES};
 use crate::placement::{MAX_FAILURE_DOMAIN_BYTES, MAX_REPLICAS, MIN_PLACEMENT_WEIGHT};
+use crate::positions::{ConfirmedOffset, FollowerPosition, MAX_REPORTED_FOLLOWERS};
 use crate::wire::{
     put_bounded_str, put_bytes32, put_i64, put_u16, put_u32, put_u64, put_u8, put_uuid, CodecError,
     Reader,
@@ -120,6 +122,11 @@ pub(crate) const COMMAND_KIND_ATTRIBUTED: u16 = 40;
 // kind 5, so kind 5's golden vectors stay byte-exact and an older voter reads
 // it as a newer format.
 const COMMAND_KIND_RELEASE_RANGE_LEASE_AS_HOLDER: u16 = 41;
+// Kind 29 with what the range's replicas confirmed. A new kind rather than new
+// fields on kind 29, for the reason kind 41 is one.
+const COMMAND_KIND_RENEW_RANGE_LEASE_WITH_POSITIONS: u16 = 42;
+// Kind 39 for a range whose acknowledged records are gone.
+const COMMAND_KIND_ACCEPT_LOST_RECORDS: u16 = 43;
 
 /// The metadata feature level of a cluster that has never recorded one: the
 /// command set of v0.6.0, the last release before levels existed (#554).
@@ -141,7 +148,7 @@ pub const BASELINE_FEATURE_LEVEL: u32 = 3;
 /// behaviour on the recorded level, so every replica applies the same
 /// thing). `every_kind_newer_than_the_baseline_release_is_gated` catches a
 /// kind that forgets; the other two are on the author.
-pub const SUPPORTED_FEATURE_LEVEL: u32 = 11;
+pub const SUPPORTED_FEATURE_LEVEL: u32 = 12;
 
 /// The level at which a promotion report may carry a lineage verdict on each
 /// quorum answer (#577). Gated by PAYLOAD rather than by kind: the command is
@@ -228,6 +235,20 @@ pub const MEMBERSHIP_INTENT_FEATURE_LEVEL: u32 = 10;
 /// held each of those old epochs, which an operator may want to decide apart
 /// from level 10.
 pub const TRANSITION_FOLDING_FEATURE_LEVEL: u32 = 11;
+
+/// The level at which metadata can learn what each replica of a range confirmed
+/// (from v0.14.0): [`MetadataCommand::RenewRangeLeaseWithPositions`] and
+/// [`MetadataCommand::AcceptLostRecords`], the records they leave, and
+/// [`MetadataError::RecordsMissing`].
+///
+/// What differs from level 11 differs only once a leader has reported positions
+/// of the range, which no release does yet. A renewal and a promotion are refused
+/// to a holder whose log ends below the recorded mark, and a promotion that names
+/// a quorum without the holder's own answer is refused. A change of the replica
+/// set removes the removed member's position. A promotion under an operator's
+/// attestation makes the recorded epochs unknown, and one for which the operator
+/// accepted a loss removes the record and says so in the transition.
+pub const REPLICA_POSITIONS_FEATURE_LEVEL: u32 = 12;
 
 /// Bound on the voters a membership intent records (#706): the admin plane's
 /// own bound on a membership request, so every change a client can ask for
@@ -458,6 +479,7 @@ const ERROR_KIND_NOT_FOUND: u16 = 4;
 const ERROR_KIND_INVALID_TRANSITION: u16 = 5;
 const ERROR_KIND_LIMIT: u16 = 6;
 const ERROR_KIND_LINEAGE_MISMATCH: u16 = 7;
+const ERROR_KIND_RECORDS_MISSING: u16 = 8;
 
 /// Common prefix of every command. `request_id` keys the exactly-once dedup
 /// table.
@@ -553,6 +575,9 @@ impl MetadataCommand {
             }
             | MetadataCommand::RenewRangeLease {
                 lease_duration_ms, ..
+            }
+            | MetadataCommand::RenewRangeLeaseWithPositions {
+                lease_duration_ms, ..
             } => *lease_duration_ms,
             // An attributed command (#706) is judged by the command it wraps,
             // as lease_clock_skew does.
@@ -584,6 +609,11 @@ impl MetadataCommand {
                 ..
             }
             | MetadataCommand::RenewRangeLease {
+                env,
+                lease_duration_ms,
+                ..
+            }
+            | MetadataCommand::RenewRangeLeaseWithPositions {
                 env,
                 lease_duration_ms,
                 ..
@@ -651,6 +681,8 @@ pub fn command_kind_name(kind: u16) -> Option<&'static str> {
         COMMAND_KIND_ATTEST_UNPROVEN_PROMOTION => "AttestUnprovenPromotion",
         COMMAND_KIND_ATTRIBUTED => "Attributed",
         COMMAND_KIND_RELEASE_RANGE_LEASE_AS_HOLDER => "ReleaseRangeLeaseAsHolder",
+        COMMAND_KIND_RENEW_RANGE_LEASE_WITH_POSITIONS => "RenewRangeLeaseWithPositions",
+        COMMAND_KIND_ACCEPT_LOST_RECORDS => "AcceptLostRecords",
         _ => return None,
     })
 }
@@ -667,6 +699,7 @@ pub fn error_kind_name(kind: u16) -> Option<&'static str> {
         ERROR_KIND_INVALID_TRANSITION => "invalid transition",
         ERROR_KIND_LIMIT => "limit",
         ERROR_KIND_LINEAGE_MISMATCH => "lineage mismatch",
+        ERROR_KIND_RECORDS_MISSING => "records missing",
         _ => return None,
     })
 }
@@ -924,6 +957,13 @@ pub enum PromotionRefusal {
     CandidateBehindVoters,
     /// The quorum's boundary fell below a watermark an earlier promotion of
     /// the range published (#449).
+    ///
+    /// Also for a candidate that ends below the range's recorded mark (level
+    /// 12), and there is no reason of its own for that. Both say that acknowledged
+    /// records are missing here and that a later try on the same disk ends the
+    /// same way, and the operator does the same for both. A new tag would be one
+    /// more that an older `vtopctl` cannot read, in every refused record of a range that
+    /// is down. Which of the two it was is in the candidate's log.
     BelowPublished,
     /// Enough replicas were fenced and answered to form a quorum, but too
     /// few of the answers had a lineage the candidate could prove (#577,
@@ -995,9 +1035,15 @@ pub struct PromotionAttestation {
     /// The attesting command's `issued_at_ms`: the operator's clock, kept
     /// for the audit and read by no decision.
     pub attested_at_ms: i64,
+    /// The range's recorded mark that the operator accepted the loss of, when
+    /// this is one of [`MetadataCommand::AcceptLostRecords`]; at offset 0 none
+    /// was recorded. Records confirmed after it are not covered.
+    pub accepted_mark: Option<ConfirmedOffset>,
 }
 
 impl PromotionAttestation {
+    /// Whoever writes one says in a tag of its own whether an accepted mark
+    /// follows, so that a release without it refuses what it cannot judge.
     pub(crate) fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
         put_uuid(out, self.attestation_id);
         put_uuid(out, self.replica_node_uuid);
@@ -1008,15 +1054,26 @@ impl PromotionAttestation {
             "attestation operator",
         )?;
         put_i64(out, self.attested_at_ms);
+        if let Some(mark) = &self.accepted_mark {
+            mark.encode_into(out);
+        }
         Ok(())
     }
 
-    pub(crate) fn decode_from(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
+    pub(crate) fn decode_from(
+        reader: &mut Reader<'_>,
+        accepts_a_loss: bool,
+    ) -> Result<Self, CodecError> {
         Ok(Self {
             attestation_id: reader.uuid("attestation id")?,
             replica_node_uuid: reader.uuid("attested replica")?,
             operator: reader.bounded_str(MAX_ATTESTATION_OPERATOR_BYTES, "attestation operator")?,
             attested_at_ms: reader.i64("attested at")?,
+            accepted_mark: if accepts_a_loss {
+                Some(ConfirmedOffset::decode_from(reader)?)
+            } else {
+                None
+            },
         })
     }
 }
@@ -1050,6 +1107,12 @@ pub enum PromotionOutcome {
         /// quorum's lineage, which is all of them but the override. Present
         /// only with lineage verdicts, so the record shows exactly which
         /// answers were counted on the operator's word.
+        ///
+        /// One with an accepted mark says that the range began again from this
+        /// holder's log, and that acknowledged records may be gone. Metadata
+        /// writes that into the record itself when the holder did not name it, so
+        /// no range gives records up without a trace. Nothing published before
+        /// such an epoch binds a later one.
         attestation: Option<PromotionAttestation>,
     },
     Refused {
@@ -1062,6 +1125,14 @@ impl PromotionOutcome {
     /// level of the oldest release that can decode it.
     pub fn feature_level(&self) -> u32 {
         match self {
+            PromotionOutcome::Established {
+                attestation:
+                    Some(PromotionAttestation {
+                        accepted_mark: Some(_),
+                        ..
+                    }),
+                ..
+            } => REPLICA_POSITIONS_FEATURE_LEVEL,
             PromotionOutcome::Established {
                 attestation: Some(_),
                 ..
@@ -1080,6 +1151,38 @@ impl PromotionOutcome {
         match self {
             PromotionOutcome::Established { attestation, .. } => attestation.as_ref(),
             PromotionOutcome::Refused { .. } => None,
+        }
+    }
+
+    /// This outcome as metadata records it when the live attestation accepts a
+    /// loss for its holder and the holder did not name it: a promotion without a
+    /// quorum has no way to, and one that proved its lineage never asks.
+    ///
+    /// Such a promotion counted no Unknown answer, and every reader of a record
+    /// with an attestation counts them all. So they are left out, as
+    /// [`Self::without_lineage`] leaves them out, and the votes recompute.
+    pub(crate) fn with_accepted_loss(&self, accepted: &PromotionAttestation) -> PromotionOutcome {
+        match self {
+            PromotionOutcome::Established {
+                boundary_offset,
+                sealed_prefix_end,
+                quorum,
+                votes,
+                required,
+                attestation: None,
+            } => PromotionOutcome::Established {
+                boundary_offset: *boundary_offset,
+                sealed_prefix_end: *sealed_prefix_end,
+                quorum: quorum
+                    .iter()
+                    .filter(|answer| answer.counts())
+                    .copied()
+                    .collect(),
+                votes: *votes,
+                required: *required,
+                attestation: Some(accepted.clone()),
+            },
+            other => other.clone(),
         }
     }
 
@@ -1168,7 +1271,13 @@ const PROMOTION_OUTCOME_ESTABLISHED_WITH_LINEAGE: u8 = 3;
 /// The lineage-carrying form followed by the attestation the promotion used
 /// (#636). Recorded only at [`PROMOTE_UNPROVEN_FEATURE_LEVEL`].
 const PROMOTION_OUTCOME_ESTABLISHED_UNDER_ATTESTATION: u8 = 4;
+/// The same with the mark whose loss the attestation accepts. Recorded only at
+/// [`REPLICA_POSITIONS_FEATURE_LEVEL`]. It can be a promotion without a quorum
+/// or one without verdicts, so an answer may say that it has none.
+const PROMOTION_OUTCOME_ESTABLISHED_WITH_ACCEPTED_LOSS: u8 = 5;
 
+/// Only within [`PROMOTION_OUTCOME_ESTABLISHED_WITH_ACCEPTED_LOSS`].
+const ANSWER_LINEAGE_NOT_RECORDED: u8 = 0;
 const ANSWER_LINEAGE_AGREED: u8 = 1;
 const ANSWER_LINEAGE_RECONCILED: u8 = 2;
 const ANSWER_LINEAGE_UNKNOWN: u8 = 3;
@@ -1197,7 +1306,10 @@ pub(crate) fn encode_promotion_outcome(
             }
             // An attestation says which answers were counted on the
             // operator's word, which only verdicts can show (#636).
-            if attestation.is_some() && !with_lineage {
+            let accepts_a_loss = attestation
+                .as_ref()
+                .is_some_and(|attestation| attestation.accepted_mark.is_some());
+            if attestation.is_some() && !with_lineage && !accepts_a_loss {
                 return Err(CodecError::InvalidValue {
                     what: "promotion attestation",
                     reason: "an attested promotion carries a lineage verdict on every answer",
@@ -1205,7 +1317,9 @@ pub(crate) fn encode_promotion_outcome(
             }
             put_u8(
                 out,
-                if attestation.is_some() {
+                if accepts_a_loss {
+                    PROMOTION_OUTCOME_ESTABLISHED_WITH_ACCEPTED_LOSS
+                } else if attestation.is_some() {
                     PROMOTION_OUTCOME_ESTABLISHED_UNDER_ATTESTATION
                 } else if with_lineage {
                     PROMOTION_OUTCOME_ESTABLISHED_WITH_LINEAGE
@@ -1227,6 +1341,7 @@ pub(crate) fn encode_promotion_outcome(
                 put_uuid(out, answer.node_uuid);
                 put_u64(out, answer.offset);
                 match answer.lineage {
+                    None if accepts_a_loss => put_u8(out, ANSWER_LINEAGE_NOT_RECORDED),
                     None => {}
                     Some(AnswerLineage::Agreed) => put_u8(out, ANSWER_LINEAGE_AGREED),
                     Some(AnswerLineage::Reconciled { truncated_records }) => {
@@ -1256,8 +1371,10 @@ pub(crate) fn decode_promotion_outcome(
     match reader.u8("promotion outcome")? {
         tag @ (PROMOTION_OUTCOME_ESTABLISHED
         | PROMOTION_OUTCOME_ESTABLISHED_WITH_LINEAGE
-        | PROMOTION_OUTCOME_ESTABLISHED_UNDER_ATTESTATION) => {
-            let attested = tag == PROMOTION_OUTCOME_ESTABLISHED_UNDER_ATTESTATION;
+        | PROMOTION_OUTCOME_ESTABLISHED_UNDER_ATTESTATION
+        | PROMOTION_OUTCOME_ESTABLISHED_WITH_ACCEPTED_LOSS) => {
+            let accepts_a_loss = tag == PROMOTION_OUTCOME_ESTABLISHED_WITH_ACCEPTED_LOSS;
+            let attested = accepts_a_loss || tag == PROMOTION_OUTCOME_ESTABLISHED_UNDER_ATTESTATION;
             let with_lineage = attested || tag == PROMOTION_OUTCOME_ESTABLISHED_WITH_LINEAGE;
             let boundary_offset = decode_optional_u64(reader, "promotion boundary offset")?;
             let sealed_prefix_end = decode_optional_u64(reader, "promotion sealed prefix end")?;
@@ -1274,19 +1391,20 @@ pub(crate) fn decode_promotion_outcome(
                 let node_uuid = reader.uuid("promotion quorum node")?;
                 let offset = reader.u64("promotion quorum offset")?;
                 let lineage = if with_lineage {
-                    Some(match reader.u8("quorum answer lineage")? {
-                        ANSWER_LINEAGE_AGREED => AnswerLineage::Agreed,
-                        ANSWER_LINEAGE_RECONCILED => AnswerLineage::Reconciled {
+                    match reader.u8("quorum answer lineage")? {
+                        ANSWER_LINEAGE_NOT_RECORDED if accepts_a_loss => None,
+                        ANSWER_LINEAGE_AGREED => Some(AnswerLineage::Agreed),
+                        ANSWER_LINEAGE_RECONCILED => Some(AnswerLineage::Reconciled {
                             truncated_records: reader.u64("quorum answer truncated records")?,
-                        },
-                        ANSWER_LINEAGE_UNKNOWN => AnswerLineage::Unknown,
+                        }),
+                        ANSWER_LINEAGE_UNKNOWN => Some(AnswerLineage::Unknown),
                         other => {
                             return Err(CodecError::UnknownTag {
                                 what: "quorum answer lineage",
                                 tag: u32::from(other),
                             })
                         }
-                    })
+                    }
                 } else {
                     None
                 };
@@ -1299,16 +1417,26 @@ pub(crate) fn decode_promotion_outcome(
             // A lineage-tagged outcome with no answers would decode to the
             // same value as the legacy tag and re-encode differently, so a
             // MAC over the re-encoding (#240 item 5) could not verify it.
-            if with_lineage && quorum.is_empty() {
+            if with_lineage && quorum.is_empty() && !accepts_a_loss {
                 return Err(CodecError::InvalidValue {
                     what: "promotion quorum answers",
                     reason: "a lineage-carrying outcome must carry at least one answer",
                 });
             }
+            let verdicts = quorum
+                .iter()
+                .filter(|answer| answer.lineage.is_some())
+                .count();
+            if accepts_a_loss && verdicts != 0 && verdicts != quorum.len() {
+                return Err(CodecError::InvalidValue {
+                    what: "promotion quorum answers",
+                    reason: "a lineage verdict must be on every answer or on none",
+                });
+            }
             let votes = reader.u32("promotion votes")?;
             let required = reader.u32("promotion required votes")?;
             let attestation = if attested {
-                Some(PromotionAttestation::decode_from(reader)?)
+                Some(PromotionAttestation::decode_from(reader, accepts_a_loss)?)
             } else {
                 None
             };
@@ -1418,6 +1546,51 @@ pub enum MetadataCommand {
         holder_node_uuid: Uuid,
         expected_fencing_epoch: u64,
         lease_duration_ms: u64,
+    },
+    /// [`MetadataCommand::RenewRangeLease`] together with what the range's
+    /// replicas confirmed, from [`REPLICA_POSITIONS_FEATURE_LEVEL`]. No release
+    /// sends one yet.
+    ///
+    /// Judged as a plain renewal first, and refused where that is. Then refused
+    /// with [`MetadataError::RecordsMissing`] when `holder_log_end` is below
+    /// the mark metadata has, or the one sent here: the holder's log went back
+    /// while it held the lease. And only for an epoch whose promotion is
+    /// recorded as established; until then a holder has verified nothing and
+    /// renews without positions.
+    ///
+    /// What the sender does with a refusal:
+    ///
+    /// - [`MetadataError::RecordsMissing`] ends its leadership: no renewal of
+    ///   either kind after it. But only as the answer to the NEWEST renewal it
+    ///   sent. One that was late, or was sent twice, is judged against a mark
+    ///   that a newer one raised since, and its log end is an old one.
+    /// - [`MetadataError::InvalidTransition`] is no word on its records. It
+    ///   renews with [`MetadataCommand::RenewRangeLease`], which says whether
+    ///   the lease itself is what was refused.
+    ///
+    /// What the sender owes, because metadata cannot check it:
+    ///
+    /// - `mark` is the quorum mark that producers are answered by, not above
+    ///   what the holder itself has synced. It is read before `holder_log_end`.
+    /// - Every replica of the range is in `followers`, at offset 0 when it has
+    ///   confirmed nothing under this grant. What it confirmed to an earlier
+    ///   grant, or said of itself when it was asked, is not a confirmation: an
+    ///   uncommitted record may have been cut from it since.
+    /// - The only replica of a range reads the recorded mark before it serves, and
+    ///   does not serve below it. Nobody is asked at its promotion, so nothing
+    ///   else tells it that it lost records. After it has written as many again,
+    ///   its log is long enough, and no renewal is refused any more.
+    RenewRangeLeaseWithPositions {
+        env: CommandEnvelope,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+        holder_node_uuid: Uuid,
+        expected_fencing_epoch: u64,
+        lease_duration_ms: u64,
+        holder_log_end: u64,
+        mark: ConfirmedOffset,
+        /// At most [`MAX_REPORTED_FOLLOWERS`], distinct, without the holder.
+        followers: Vec<FollowerPosition>,
     },
     /// Report what a grant became (#240 item 5): the holder of
     /// `fencing_epoch` records the evidence its promotion computed — the
@@ -1877,6 +2050,31 @@ pub enum MetadataCommand {
         replica_node_uuid: Uuid,
         operator: String,
     },
+    /// An attestation as [`MetadataCommand::AttestUnprovenPromotion`] records
+    /// it, by an operator who also accepts that records a majority confirmed
+    /// are lost. From [`REPLICA_POSITIONS_FEATURE_LEVEL`]; no release sends one
+    /// yet.
+    ///
+    /// A promotion is refused while its holder's log ends below the range's
+    /// recorded mark, also under a plain attestation. While this form is the
+    /// live one, the next promotion of the replica it names is recorded all the
+    /// same, and takes the mark and every position with it: the range begins
+    /// again from what that replica holds. It need not name the attestation. A
+    /// promotion without a quorum cannot, and one that proves its lineage has no
+    /// reason to. The transition record says that the loss was accepted.
+    ///
+    /// `accepted_mark` is the mark that the operator was shown, with its epoch.
+    /// It is refused when that is not the recorded one (0 and 0: none is). So a
+    /// command that is late meets no mark of other records at the same offset.
+    /// It covers no loss of records that were confirmed after it.
+    AcceptLostRecords {
+        env: CommandEnvelope,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+        replica_node_uuid: Uuid,
+        operator: String,
+        accepted_mark: ConfirmedOffset,
+    },
     /// A data node's own account of what it runs (#634): its release, the
     /// highest replica-plane protocol it speaks, and the highest metadata
     /// feature level it implements. Sent when the node starts, and repeated
@@ -1959,6 +2157,8 @@ impl MetadataCommand {
             MetadataCommand::AttestUnprovenPromotion { .. } => PROMOTE_UNPROVEN_FEATURE_LEVEL,
             // A holder's own release (#732).
             MetadataCommand::ReleaseRangeLeaseAsHolder { .. } => HOLDER_RELEASE_FEATURE_LEVEL,
+            MetadataCommand::RenewRangeLeaseWithPositions { .. }
+            | MetadataCommand::AcceptLostRecords { .. } => REPLICA_POSITIONS_FEATURE_LEVEL,
             // The wrapper is kind 40, new at level 9; it also carries its
             // subject, which a later level may raise above it.
             MetadataCommand::Attributed { subject, .. } => {
@@ -1980,6 +2180,7 @@ impl MetadataCommand {
             | MetadataCommand::GrantRangeLease { env, .. }
             | MetadataCommand::AcquireRangeLease { env, .. }
             | MetadataCommand::RenewRangeLease { env, .. }
+            | MetadataCommand::RenewRangeLeaseWithPositions { env, .. }
             | MetadataCommand::ReportPromotionOutcome { env, .. }
             | MetadataCommand::ReleaseRangeLease { env, .. }
             | MetadataCommand::ReleaseRangeLeaseAsHolder { env, .. }
@@ -2014,6 +2215,7 @@ impl MetadataCommand {
             | MetadataCommand::SetRangeReplicaSet { env, .. }
             | MetadataCommand::ReportNodeVersion { env, .. }
             | MetadataCommand::AttestUnprovenPromotion { env, .. }
+            | MetadataCommand::AcceptLostRecords { env, .. }
             | MetadataCommand::MembershipIntent { env, .. } => env,
             // The subject's: a retry of an attributed command dedups against
             // the original whoever asked.
@@ -2116,6 +2318,39 @@ impl MetadataCommand {
                 put_uuid(&mut out, *range_uuid);
                 put_uuid(&mut out, *holder_node_uuid);
                 put_u64(&mut out, *expected_fencing_epoch);
+            }
+            MetadataCommand::RenewRangeLeaseWithPositions {
+                env,
+                topic_uuid,
+                range_uuid,
+                holder_node_uuid,
+                expected_fencing_epoch,
+                lease_duration_ms,
+                holder_log_end,
+                mark,
+                followers,
+            } => {
+                if followers.len() > MAX_REPORTED_FOLLOWERS {
+                    return Err(CodecError::BoundExceeded {
+                        what: "reported followers",
+                        actual: followers.len(),
+                        maximum: MAX_REPORTED_FOLLOWERS,
+                    });
+                }
+                put_u16(&mut out, COMMAND_KIND_RENEW_RANGE_LEASE_WITH_POSITIONS);
+                encode_envelope(&mut out, env);
+                put_uuid(&mut out, *topic_uuid);
+                put_uuid(&mut out, *range_uuid);
+                put_uuid(&mut out, *holder_node_uuid);
+                put_u64(&mut out, *expected_fencing_epoch);
+                put_u64(&mut out, *lease_duration_ms);
+                put_u64(&mut out, *holder_log_end);
+                mark.encode_into(&mut out);
+                put_u16(&mut out, followers.len() as u16);
+                for follower in followers {
+                    put_uuid(&mut out, follower.node_uuid);
+                    follower.confirmed.encode_into(&mut out);
+                }
             }
             MetadataCommand::AcquireRangeLease {
                 env,
@@ -2226,6 +2461,27 @@ impl MetadataCommand {
                     MAX_ATTESTATION_OPERATOR_BYTES,
                     "attestation operator",
                 )?;
+            }
+            MetadataCommand::AcceptLostRecords {
+                env,
+                topic_uuid,
+                range_uuid,
+                replica_node_uuid,
+                operator,
+                accepted_mark,
+            } => {
+                put_u16(&mut out, COMMAND_KIND_ACCEPT_LOST_RECORDS);
+                encode_envelope(&mut out, env);
+                put_uuid(&mut out, *topic_uuid);
+                put_uuid(&mut out, *range_uuid);
+                put_uuid(&mut out, *replica_node_uuid);
+                put_bounded_str(
+                    &mut out,
+                    operator,
+                    MAX_ATTESTATION_OPERATOR_BYTES,
+                    "attestation operator",
+                )?;
+                accepted_mark.encode_into(&mut out);
             }
             MetadataCommand::ReportNodeVersion {
                 env,
@@ -2880,6 +3136,42 @@ impl MetadataCommand {
                 expected_fencing_epoch: reader.u64("expected fencing epoch")?,
                 lease_duration_ms: reader.u64("lease duration ms")?,
             }),
+            COMMAND_KIND_RENEW_RANGE_LEASE_WITH_POSITIONS => {
+                let env = decode_envelope(reader)?;
+                let topic_uuid = reader.uuid("topic uuid")?;
+                let range_uuid = reader.uuid("range uuid")?;
+                let holder_node_uuid = reader.uuid("holder node uuid")?;
+                let expected_fencing_epoch = reader.u64("expected fencing epoch")?;
+                let lease_duration_ms = reader.u64("lease duration ms")?;
+                let holder_log_end = reader.u64("holder log end")?;
+                let mark = ConfirmedOffset::decode_from(reader)?;
+                let count = usize::from(reader.u16("reported follower count")?);
+                if count > MAX_REPORTED_FOLLOWERS {
+                    return Err(CodecError::BoundExceeded {
+                        what: "reported followers",
+                        actual: count,
+                        maximum: MAX_REPORTED_FOLLOWERS,
+                    });
+                }
+                let mut followers = Vec::with_capacity(count);
+                for _ in 0..count {
+                    followers.push(FollowerPosition {
+                        node_uuid: reader.uuid("reported follower")?,
+                        confirmed: ConfirmedOffset::decode_from(reader)?,
+                    });
+                }
+                Ok(MetadataCommand::RenewRangeLeaseWithPositions {
+                    env,
+                    topic_uuid,
+                    range_uuid,
+                    holder_node_uuid,
+                    expected_fencing_epoch,
+                    lease_duration_ms,
+                    holder_log_end,
+                    mark,
+                    followers,
+                })
+            }
             COMMAND_KIND_REPORT_PROMOTION_OUTCOME => Ok(MetadataCommand::ReportPromotionOutcome {
                 env: decode_envelope(reader)?,
                 topic_uuid: reader.uuid("topic uuid")?,
@@ -2936,6 +3228,15 @@ impl MetadataCommand {
                         .bounded_str(MAX_ATTESTATION_OPERATOR_BYTES, "attestation operator")?,
                 })
             }
+            COMMAND_KIND_ACCEPT_LOST_RECORDS => Ok(MetadataCommand::AcceptLostRecords {
+                env: decode_envelope(reader)?,
+                topic_uuid: reader.uuid("topic uuid")?,
+                range_uuid: reader.uuid("range uuid")?,
+                replica_node_uuid: reader.uuid("attested replica")?,
+                operator: reader
+                    .bounded_str(MAX_ATTESTATION_OPERATOR_BYTES, "attestation operator")?,
+                accepted_mark: ConfirmedOffset::decode_from(reader)?,
+            }),
             COMMAND_KIND_REPORT_NODE_VERSION => Ok(MetadataCommand::ReportNodeVersion {
                 env: decode_envelope(reader)?,
                 node_uuid: reader.uuid("node uuid")?,
@@ -3405,6 +3706,14 @@ pub enum MetadataError {
     InvalidTransition(String),
     #[error("limit violated: {0}")]
     Limit(String),
+    /// The holder of a lease, or of a promotion, has less than a majority of
+    /// the range's replicas confirmed. Yielded only once metadata has a mark of
+    /// the range ([`REPLICA_POSITIONS_FEATURE_LEVEL`]).
+    #[error(
+        "records are missing: the holder's log ends at offset {held}, and a majority confirmed \
+         every record below offset {confirmed}"
+    )]
+    RecordsMissing { held: u64, confirmed: u64 },
 }
 
 impl MetadataError {
@@ -3431,6 +3740,7 @@ impl MetadataError {
             MetadataError::NotFound => ERROR_KIND_NOT_FOUND,
             MetadataError::InvalidTransition(_) => ERROR_KIND_INVALID_TRANSITION,
             MetadataError::Limit(_) => ERROR_KIND_LIMIT,
+            MetadataError::RecordsMissing { .. } => ERROR_KIND_RECORDS_MISSING,
         }
     }
 
@@ -3461,6 +3771,11 @@ impl MetadataError {
                 put_u16(out, ERROR_KIND_LIMIT);
                 put_bounded_str(out, detail, MAX_ERROR_DETAIL_BYTES, "error detail")?;
             }
+            MetadataError::RecordsMissing { held, confirmed } => {
+                put_u16(out, ERROR_KIND_RECORDS_MISSING);
+                put_u64(out, *held);
+                put_u64(out, *confirmed);
+            }
         }
         Ok(())
     }
@@ -3488,6 +3803,10 @@ impl MetadataError {
             ERROR_KIND_LIMIT => Ok(MetadataError::Limit(
                 reader.bounded_str(MAX_ERROR_DETAIL_BYTES, "error detail")?,
             )),
+            ERROR_KIND_RECORDS_MISSING => Ok(MetadataError::RecordsMissing {
+                held: reader.u64("held offset")?,
+                confirmed: reader.u64("confirmed offset")?,
+            }),
             other => Err(CodecError::UnknownTag {
                 what: "error kind",
                 tag: u32::from(other),
@@ -3809,6 +4128,11 @@ pub(crate) mod tests {
                     env,
                     lease_duration_ms,
                     ..
+                }
+                | MetadataCommand::RenewRangeLeaseWithPositions {
+                    env,
+                    lease_duration_ms,
+                    ..
                 } => {
                     checked += 1;
                     let skew = skew.expect("the lease pair is checked");
@@ -3819,8 +4143,8 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(
-            checked, 2,
-            "both lease-election commands are in the fixture"
+            checked, 3,
+            "every command that computes a deadline is in the fixture"
         );
     }
 
@@ -3873,11 +4197,22 @@ pub(crate) mod tests {
         for command in every_command() {
             if !matches!(
                 command,
-                MetadataCommand::AcquireRangeLease { .. } | MetadataCommand::RenewRangeLease { .. }
+                MetadataCommand::AcquireRangeLease { .. }
+                    | MetadataCommand::RenewRangeLease { .. }
+                    | MetadataCommand::RenewRangeLeaseWithPositions { .. }
             ) {
                 assert_eq!(command.lease_duration_refusal(), None, "{command:?}");
             }
         }
+        let mut with_positions = renewal_with_positions(1);
+        assert_eq!(with_positions.lease_duration_refusal(), None);
+        if let MetadataCommand::RenewRangeLeaseWithPositions {
+            lease_duration_ms, ..
+        } = &mut with_positions
+        {
+            *lease_duration_ms = MAX_LEASE_DURATION_MS + 1;
+        }
+        assert!(with_positions.lease_duration_refusal().is_some());
     }
 
     #[test]
@@ -4429,7 +4764,55 @@ pub(crate) mod tests {
                 holder_node_uuid: Uuid::from_u128(10),
                 fencing_epoch: 5,
             },
+            // At the end, so that the seeds of the commands before them keep
+            // their names.
+            renewal_with_positions(90),
+            MetadataCommand::AcceptLostRecords {
+                env: envelope(91),
+                topic_uuid: Uuid::from_u128(20),
+                range_uuid: Uuid::from_u128(21),
+                replica_node_uuid: Uuid::from_u128(10),
+                operator: "oncall@example".to_owned(),
+                accepted_mark: ConfirmedOffset {
+                    offset: 4_096,
+                    epoch: 7,
+                },
+            },
         ]
+    }
+
+    /// Two followers: one that holds all of the mark, and one that stopped
+    /// under an earlier leader.
+    fn renewal_with_positions(request: u128) -> MetadataCommand {
+        MetadataCommand::RenewRangeLeaseWithPositions {
+            env: envelope(request),
+            topic_uuid: Uuid::from_u128(20),
+            range_uuid: Uuid::from_u128(21),
+            holder_node_uuid: Uuid::from_u128(10),
+            expected_fencing_epoch: 9,
+            lease_duration_ms: 15_000,
+            holder_log_end: 520,
+            mark: ConfirmedOffset {
+                offset: 500,
+                epoch: 9,
+            },
+            followers: vec![
+                FollowerPosition {
+                    node_uuid: Uuid::from_u128(11),
+                    confirmed: ConfirmedOffset {
+                        offset: 500,
+                        epoch: 9,
+                    },
+                },
+                FollowerPosition {
+                    node_uuid: Uuid::from_u128(12),
+                    confirmed: ConfirmedOffset {
+                        offset: 320,
+                        epoch: 7,
+                    },
+                },
+            ],
+        }
     }
 
     pub(crate) fn every_response() -> Vec<MetadataResponse> {
@@ -4469,6 +4852,10 @@ pub(crate) mod tests {
             MetadataResponse::Rejected(MetadataError::NotFound),
             MetadataResponse::Rejected(MetadataError::invalid_transition("dead -> active")),
             MetadataResponse::Rejected(MetadataError::limit("too many ranges")),
+            MetadataResponse::Rejected(MetadataError::RecordsMissing {
+                held: 480,
+                confirmed: 500,
+            }),
         ]
     }
 
@@ -4531,8 +4918,111 @@ pub(crate) mod tests {
                 replica_node_uuid: Uuid::from_u128(12),
                 operator: "oncall@example".to_owned(),
                 attested_at_ms: 1_700_000_000_000,
+                accepted_mark: None,
             }),
         }
+    }
+
+    /// Level 12: a promotion for which a loss was accepted reads back in every
+    /// shape that metadata writes, with and without verdicts and answers. Half of
+    /// the answers with one is a shape that nobody writes.
+    #[test]
+    fn a_promotion_with_an_accepted_loss_reads_back_in_every_shape() {
+        let mut outcome = attested_outcome();
+        let PromotionOutcome::Established {
+            attestation: Some(attestation),
+            ..
+        } = &mut outcome
+        else {
+            unreachable!()
+        };
+        attestation.accepted_mark = Some(ConfirmedOffset {
+            offset: 700,
+            epoch: 6,
+        });
+        let accepted = attestation.clone();
+        let with = |change: fn(&mut Vec<QuorumAnswer>)| {
+            let mut outcome = outcome.clone();
+            if let PromotionOutcome::Established { quorum, .. } = &mut outcome {
+                change(quorum);
+            }
+            outcome
+        };
+        for (what, outcome) in [
+            ("with verdicts", outcome.clone()),
+            (
+                "without",
+                with(|quorum| quorum.iter_mut().for_each(|answer| answer.lineage = None)),
+            ),
+            ("one replica", with(Vec::clear)),
+        ] {
+            let mut bytes = Vec::new();
+            encode_promotion_outcome(&mut bytes, &outcome).unwrap();
+            assert_eq!(
+                bytes[0], PROMOTION_OUTCOME_ESTABLISHED_WITH_ACCEPTED_LOSS,
+                "{what}"
+            );
+            let mut reader = Reader::new(&bytes);
+            assert_eq!(
+                decode_promotion_outcome(&mut reader).unwrap(),
+                outcome,
+                "{what}"
+            );
+            reader.finish().unwrap();
+            assert_eq!(outcome.feature_level(), REPLICA_POSITIONS_FEATURE_LEVEL);
+        }
+
+        let mut bytes = Vec::new();
+        encode_promotion_outcome(&mut bytes, &outcome).unwrap();
+        // tag, boundary 9, sealed end 1, count 2, node 16, offset 8.
+        let first_verdict = 1 + 9 + 1 + 2 + 16 + 8;
+        assert_eq!(bytes[first_verdict], ANSWER_LINEAGE_UNKNOWN);
+        bytes[first_verdict] = ANSWER_LINEAGE_NOT_RECORDED;
+        assert!(matches!(
+            decode_promotion_outcome(&mut Reader::new(&bytes)),
+            Err(CodecError::InvalidValue {
+                what: "promotion quorum answers",
+                ..
+            })
+        ));
+        assert!(encode_promotion_outcome(
+            &mut Vec::new(),
+            &with(|quorum| quorum[0].lineage = None)
+        )
+        .is_err());
+
+        // What metadata writes for a holder that did not name it.
+        let proven = PromotionOutcome::Established {
+            boundary_offset: Some(500),
+            sealed_prefix_end: None,
+            quorum: vec![
+                QuorumAnswer {
+                    node_uuid: Uuid::from_u128(12),
+                    offset: 500,
+                    lineage: Some(AnswerLineage::Agreed),
+                },
+                QuorumAnswer {
+                    node_uuid: Uuid::from_u128(11),
+                    offset: 400,
+                    lineage: Some(AnswerLineage::Unknown),
+                },
+            ],
+            votes: 1,
+            required: 1,
+            attestation: None,
+        };
+        let PromotionOutcome::Established {
+            quorum,
+            attestation,
+            ..
+        } = proven.with_accepted_loss(&accepted)
+        else {
+            unreachable!()
+        };
+        assert_eq!(attestation.as_ref(), Some(&accepted));
+        assert_eq!(quorum.len(), 1);
+        // One that named it stays as it was reported.
+        assert_eq!(outcome.with_accepted_loss(&accepted), outcome);
     }
 
     /// #636: the attestation command, a report that used one, and the
@@ -5092,7 +5582,7 @@ pub(crate) mod tests {
         // The same wrapper with the kind a later release adds is the same
         // reading for THIS build.
         let mut later = encoded;
-        later[..2].copy_from_slice(&(COMMAND_KIND_RELEASE_RANGE_LEASE_AS_HOLDER + 1).to_be_bytes());
+        later[..2].copy_from_slice(&(COMMAND_KIND_ACCEPT_LOST_RECORDS + 1).to_be_bytes());
         assert!(crate::storage::is_newer_format(
             &MetadataCommand::decode(&later).unwrap_err()
         ));
@@ -5124,6 +5614,83 @@ pub(crate) mod tests {
         assert!(release.feature_level() > PREVIOUS_RELEASE_LEVEL);
         assert_eq!(release.feature_level(), HOLDER_RELEASE_FEATURE_LEVEL);
         assert_eq!(MetadataCommand::decode(&encoded).unwrap(), release);
+    }
+
+    /// Kinds 42 and 43 (from v0.14.0) are the first two that v0.13.x does not
+    /// know. Its decoder reaches the unknown-kind arm, which its store reports
+    /// as a newer format and not as corruption, and both are gated above its
+    /// level, so neither reaches the log of a voter that runs it.
+    #[test]
+    fn an_older_voter_reads_the_positions_kinds_as_a_newer_format() {
+        const PREVIOUS_RELEASE_HIGHEST_KIND: u16 = 41;
+        const PREVIOUS_RELEASE_LEVEL: u32 = 11;
+        let last_two = &every_command()[every_command().len() - 2..];
+        for (command, above) in last_two.iter().zip(1..) {
+            let encoded = command.encode().unwrap();
+            let kind = u16::from_be_bytes([encoded[0], encoded[1]]);
+            assert_eq!(kind, PREVIOUS_RELEASE_HIGHEST_KIND + above);
+            assert!(crate::storage::is_newer_format(&CodecError::UnknownTag {
+                what: "command kind",
+                tag: u32::from(kind),
+            }));
+            assert!(command.feature_level() > PREVIOUS_RELEASE_LEVEL);
+            assert_eq!(command.feature_level(), REPLICA_POSITIONS_FEATURE_LEVEL);
+        }
+    }
+
+    /// What a renewal with positions costs in the log of the metadata nodes,
+    /// every few seconds for every range: 90 bytes for the plain one, 180 with
+    /// two followers, 32 for each more.
+    #[test]
+    fn a_renewal_with_positions_has_a_known_size_and_a_bounded_list() {
+        let plain = MetadataCommand::RenewRangeLease {
+            env: envelope(1),
+            topic_uuid: Uuid::from_u128(20),
+            range_uuid: Uuid::from_u128(21),
+            holder_node_uuid: Uuid::from_u128(10),
+            expected_fencing_epoch: 9,
+            lease_duration_ms: 15_000,
+        };
+        assert_eq!(plain.encode().unwrap().len(), 90);
+
+        let of = |count: usize| {
+            let mut command = renewal_with_positions(1);
+            if let MetadataCommand::RenewRangeLeaseWithPositions { followers, .. } = &mut command {
+                *followers = (0..count as u128)
+                    .map(|node| FollowerPosition {
+                        node_uuid: Uuid::from_u128(100 + node),
+                        confirmed: ConfirmedOffset::default(),
+                    })
+                    .collect();
+            }
+            command
+        };
+        assert_eq!(of(2).encode().unwrap().len(), 180);
+        let largest = of(MAX_REPORTED_FOLLOWERS).encode().unwrap();
+        assert_eq!(largest.len(), 1_108);
+        assert_eq!(
+            MetadataCommand::decode(&largest).unwrap(),
+            of(MAX_REPORTED_FOLLOWERS)
+        );
+
+        assert!(matches!(
+            of(MAX_REPORTED_FOLLOWERS + 1).encode(),
+            Err(CodecError::BoundExceeded {
+                what: "reported followers",
+                ..
+            })
+        ));
+        // A count above the bound is refused before anything is read for it.
+        let mut forged = of(0).encode().unwrap();
+        let count_at = forged.len() - 2;
+        forged[count_at..].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert!(matches!(
+            MetadataCommand::decode(&forged),
+            Err(CodecError::BoundExceeded {
+                what: "reported followers",
+                ..
+            })
+        ));
     }
 
     /// #706: the wrapper is audited as what it carries, so an applied record
@@ -5191,6 +5758,10 @@ pub(crate) mod tests {
             MetadataError::NotFound,
             MetadataError::invalid_transition("x"),
             MetadataError::limit("x"),
+            MetadataError::RecordsMissing {
+                held: 1,
+                confirmed: 2,
+            },
         ] {
             let mut out = Vec::new();
             error.encode_into(&mut out).unwrap();
@@ -5294,7 +5865,7 @@ pub(crate) mod tests {
         // audited as `cluster.membership`, as
         // `audit::a_tail_entry_of_an_intent_is_recorded_as_the_intent_is`
         // shows.
-        assert_eq!(names.len(), 41, "every_command() must hold every variant");
+        assert_eq!(names.len(), 43, "every_command() must hold every variant");
         // The wrapper is audited as what it carries (#706), and says so in
         // `an_attributed_command_is_audited_as_its_subject`; the list below is
         // of the bare commands.
@@ -5329,6 +5900,7 @@ pub(crate) mod tests {
             "SetFeatureLevel",
             "SetRangeReplicaSet",
             "AttestUnprovenPromotion",
+            "AcceptLostRecords",
         ]
         .into_iter()
         .collect();
@@ -5343,7 +5915,8 @@ pub(crate) mod tests {
             let expected_action = match command {
                 MetadataCommand::SetFeatureLevel { .. } => AuditAction::ClusterEnableFeatures,
                 MetadataCommand::CreateTopic { .. } => AuditAction::ClusterCreateTopic,
-                MetadataCommand::AttestUnprovenPromotion { .. } => AuditAction::PromotionAttest,
+                MetadataCommand::AttestUnprovenPromotion { .. }
+                | MetadataCommand::AcceptLostRecords { .. } => AuditAction::PromotionAttest,
                 _ => AuditAction::ClusterPropose,
             };
             assert_eq!(audit.action, expected_action, "{}", audit.command);
@@ -5786,6 +6359,10 @@ pub(crate) mod tests {
             MetadataError::NotFound,
             MetadataError::invalid_transition("x"),
             MetadataError::limit("x"),
+            MetadataError::RecordsMissing {
+                held: 1,
+                confirmed: 2,
+            },
         ];
         let mut names = std::collections::BTreeSet::new();
         for error in &errors {
