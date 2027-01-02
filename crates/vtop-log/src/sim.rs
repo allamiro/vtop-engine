@@ -6,7 +6,7 @@
 //! simulated crash discards volatile state. [`FaultPlan::CrashDuringWrite`]
 //! instead keeps the volatile op log as an in-order prefix whose final write
 //! may be torn at any byte. [`FaultPlan::CrashKeeping`] keeps any part of it,
-//! in any combination, as a file system may that writes back in its own order.
+//! in any combination, as a file system may write back in its own order.
 
 use crate::env::{Clock, DirEntryInfo, Env, OpenMode, Rng, Storage, StorageFile};
 use std::collections::{BTreeMap, BTreeSet};

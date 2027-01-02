@@ -42,7 +42,7 @@ use crate::offsets::{Committed, OffsetStore};
 use crate::records::{BatchError, RecordBatch};
 use crate::refusals::{Refusal, Refusals};
 use crate::topics::{Resolved, TopicMap};
-use crate::turnstile::Turnstile;
+use crate::turnstile::{Turn, Turnstile};
 use crate::wire::{Decoder, Encoder};
 use futures::FutureExt;
 use std::collections::HashMap;
@@ -51,6 +51,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+mod pipeline;
 
 /// How the gateway presents itself and bounds what it does.
 #[derive(Debug, Clone)]
@@ -125,6 +127,12 @@ pub struct GatewayConfig {
     /// read after it — 5 s under Kafka's 6 s minimum, as Kafka's own
     /// `offsets.commit.timeout.ms` sits under its `group.min.session.timeout.ms`.
     pub max_offset_wait: Duration,
+    /// How many produce requests of ONE connection may be in the backend at a
+    /// time (#596). At 1 a session answers each request before it reads the
+    /// next. Above it, the sets of an idempotent producer are handed on as soon
+    /// as the one before has its place in the log's order, and are answered in
+    /// the order they came. Kafka's idempotent producers keep at most 5.
+    pub max_in_flight_produce: usize,
 }
 
 impl Default for GatewayConfig {
@@ -147,6 +155,7 @@ impl Default for GatewayConfig {
             drain_timeout: Duration::from_secs(5),
             groups: GroupConfig::default(),
             max_offset_wait: Duration::from_secs(5),
+            max_in_flight_produce: 1,
         }
     }
 }
@@ -634,6 +643,56 @@ enum Answer {
 /// One idempotent producer on one topic, as the gateway orders its sets.
 type ProducerKey = (String, i64, i16);
 
+/// Every producer with a set in line: see [`Gateway::producer_order`].
+type ProducerOrder = Arc<std::sync::Mutex<HashMap<ProducerKey, Arc<Turnstile>>>>;
+
+/// A producer's turn, from when it is served. Dropping it passes the turn on,
+/// and removes the producer's entry if nobody is in line behind it.
+struct InLine {
+    order: ProducerOrder,
+    key: ProducerKey,
+    turnstile: Arc<Turnstile>,
+    turn: Option<Turn>,
+}
+
+impl Drop for InLine {
+    fn drop(&mut self) {
+        drop(self.turn.take());
+        // Under the map lock, so a set arriving now either finds the entry and
+        // takes a ticket (and it stays) or finds none. Only the entry this turn
+        // was of: the sets that came after may have emptied and removed it
+        // already, and the next one made another.
+        let mut order = self
+            .order
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ours = order
+            .get(&self.key)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.turnstile));
+        if ours && self.turnstile.idle() {
+            order.remove(&self.key);
+        }
+    }
+}
+
+/// What the partitions of one produce request share.
+struct ProduceRun {
+    /// ONE deadline for the request (review): the client's `timeout_ms`
+    /// under the gateway's cap — the appends run one after another, and N of
+    /// them must not take N budgets.
+    deadline: tokio::time::Instant,
+    /// The topics served: enumerated once for the request, and only if a
+    /// redirect is ever considered.
+    served: Option<Result<Vec<String>, ErrorCode>>,
+    /// ONE decompression budget for the request (#596, review): every
+    /// compressed batch of every partition entry draws it down, so a
+    /// request may expand to no more than one uncompressed field carries,
+    /// however many entries (repeated ones included) it lists.
+    budget: usize,
+    /// Given by a session that sends on without waiting for the answer.
+    pipelined: Option<pipeline::Pipelined>,
+}
+
 pub struct Gateway {
     /// Each idempotent producer's place in line (#457, review): the ticket is
     /// taken in the session's request order, BEFORE the append is handed to
@@ -641,9 +700,10 @@ pub struct Gateway {
     /// so a ticket taken inside the task could reverse two sets of one
     /// producer, a reordering the client never made and reads as fatal. The
     /// task then waits its turn on the pool, and a set behind a timed-out one
-    /// waits until that append is done. An entry lives while a ticket is
-    /// outstanding.
-    producer_order: Arc<std::sync::Mutex<HashMap<ProducerKey, Arc<Turnstile>>>>,
+    /// waits until that append is done, or, in a pipelined session, until it
+    /// has its place in the log's order (#596). An entry lives while a ticket
+    /// is outstanding.
+    producer_order: ProducerOrder,
     /// The consumer groups this gateway coordinates (#457 slice 2).
     groups: Arc<Coordinator>,
     /// Where committed offsets live; `None` refuses commits by name.
@@ -683,6 +743,9 @@ pub struct Gateway {
     topics: TopicMap,
     config: GatewayConfig,
     sessions: Arc<tokio::sync::Semaphore>,
+    /// One permit for each set that is in the backend beside another one of
+    /// its connection (#596), over all sessions.
+    extra_produces: Arc<tokio::sync::Semaphore>,
     refused_sessions: std::sync::atomic::AtomicU64,
     /// Set once `serve` stops accepting (review): a frame completed after
     /// that is dropped, never answered, so nothing starts a bridge call
@@ -1078,6 +1141,7 @@ impl Gateway {
             topics,
             config,
             sessions,
+            extra_produces: Arc::new(tokio::sync::Semaphore::new(pipeline::MAX_EXTRA_PRODUCES)),
             refused_sessions: std::sync::atomic::AtomicU64::new(0),
             producer_order: Arc::new(std::sync::Mutex::new(HashMap::new())),
             groups: Arc::new(Coordinator::new(group_config)),
@@ -1283,6 +1347,9 @@ impl Gateway {
         mut socket: TcpStream,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> std::io::Result<()> {
+        if self.config.max_in_flight_produce > 1 {
+            return Box::pin(self.pipelined_session(socket, shutdown)).await;
+        }
         let reads = Reads::default();
         loop {
             // Between frames is where shutdown is heard (review): a request
@@ -1305,44 +1372,22 @@ impl Gateway {
                 }
                 Ok(Err(error)) => return Err(error),
             };
-            if len < 0 || len as usize > self.config.max_frame_bytes {
-                tracing::warn!(
-                    len,
-                    max = self.config.max_frame_bytes,
-                    "kafka request frame refused: length outside the bound; connection closed"
-                );
+            let Some(len) = self.frame_length(len) else {
                 return Ok(());
-            }
-            // The body as it arrives (review): the buffer grows with the
-            // bytes received, never with the length announced, and the wait
-            // for the rest of a frame has an end. A peer that announces
-            // 32 MiB and stops holds what it sent, for `frame_read_timeout`.
-            let len = len as usize;
+            };
             let mut body = Vec::with_capacity(len.min(INITIAL_FRAME_CAPACITY));
-            let mut rest = (&mut socket).take(len as u64);
             // A frame still arriving when shutdown comes is dropped (review):
             // it was never a request, and waiting for its tail would hold
             // the drain for `frame_read_timeout`.
-            let read = tokio::select! {
-                read = tokio::time::timeout(self.config.frame_read_timeout, rest.read_to_end(&mut body)) => read,
+            let whole = tokio::select! {
+                whole = self.read_body(&mut socket, len, &mut body) => whole?,
                 _ = shutdown_signalled(&mut shutdown) => {
                     tracing::debug!(len, received = body.len(), "kafka session closed on shutdown mid-frame");
                     return Ok(());
                 }
             };
-            match read {
-                Err(_) => {
-                    tracing::warn!(
-                        len,
-                        received = body.len(),
-                        "kafka request body not delivered within the frame read timeout; connection closed"
-                    );
-                    return Ok(());
-                }
-                Ok(Err(error)) => return Err(error),
-                // The peer went away mid-frame: a session over, not a request.
-                Ok(Ok(received)) if received < len => return Ok(()),
-                Ok(Ok(_)) => {}
+            if !whole {
+                return Ok(());
             }
             // Read whole, but after the gateway closed (review): dropped, so
             // no bridge call starts past the point the embedder was told
@@ -1369,6 +1414,55 @@ impl Gateway {
                 }
                 Answer::Refused => return Ok(()),
             }
+        }
+    }
+
+    /// The length a frame announced, or `None`, said on the log, for one
+    /// outside the bound: the connection is closed.
+    fn frame_length(&self, len: i32) -> Option<usize> {
+        let within = usize::try_from(len)
+            .ok()
+            .filter(|len| *len <= self.config.max_frame_bytes);
+        if within.is_none() {
+            tracing::warn!(
+                len,
+                max = self.config.max_frame_bytes,
+                "kafka request frame refused: length outside the bound; connection closed"
+            );
+        }
+        within
+    }
+
+    /// The body of a frame as it arrives (review): the buffer grows with the
+    /// bytes received, never with the length announced, and the wait
+    /// for the rest of a frame has an end. A peer that announces
+    /// 32 MiB and stops holds what it sent, for `frame_read_timeout`.
+    ///
+    /// `false` when it did not come whole: the connection is over.
+    async fn read_body<R>(
+        &self,
+        socket: &mut R,
+        len: usize,
+        body: &mut Vec<u8>,
+    ) -> std::io::Result<bool>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        let mut rest = socket.take(len as u64);
+        let read = rest.read_to_end(body);
+        match tokio::time::timeout(self.config.frame_read_timeout, read).await {
+            Err(_) => {
+                tracing::warn!(
+                    len,
+                    received = body.len(),
+                    "kafka request body not delivered within the frame read timeout; connection closed"
+                );
+                Ok(false)
+            }
+            Ok(Err(error)) => Err(error),
+            // Short, when the peer went away mid-frame: a session over, not a
+            // request.
+            Ok(Ok(received)) => Ok(received == len),
         }
     }
 
@@ -1423,7 +1517,7 @@ impl Gateway {
                 Err(error) => Err(error),
             },
             ApiKey::Produce => match consumed(decode_produce(&mut d, version), &d, "Produce") {
-                Ok(request) => match self.produce(request).await {
+                Ok(request) => match self.produce(request, None).await {
                     Ok(topics) => {
                         encode_produce(&mut out, version, &topics);
                         Ok(None)
@@ -2892,7 +2986,11 @@ impl Gateway {
         (ErrorCode::None, producer_id, 0)
     }
 
-    async fn produce(&self, request: ProduceRequest) -> Result<Vec<ProduceTopicResponse>, String> {
+    async fn produce(
+        &self,
+        request: ProduceRequest,
+        pipelined: Option<pipeline::Pipelined>,
+    ) -> Result<Vec<ProduceTopicResponse>, String> {
         if request.acks == 0 {
             // acks=0 has no representation here: the broker acknowledges what
             // it durably appended and nothing else, and a client sending
@@ -2906,20 +3004,14 @@ impl Gateway {
         let refused_whole = request.transactional_id.as_ref().map(|id| {
             format!("transactional produce (transactional_id {id:?}) is out of scope (#225)")
         });
-        // ONE deadline for the request (review): the client's `timeout_ms`
-        // under the gateway's cap, shared by every partition — the appends
-        // run one after another, and N of them must not take N budgets.
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_millis(request.timeout_ms.max(1) as u64)
-                .min(self.config.max_produce_wait);
+        let timeout = Duration::from_millis(request.timeout_ms.max(1) as u64);
+        let mut run = ProduceRun {
+            deadline: tokio::time::Instant::now() + timeout.min(self.config.max_produce_wait),
+            served: None,
+            budget: crate::wire::MAX_FIELD_BYTES,
+            pipelined,
+        };
         let mut topics = Vec::with_capacity(request.topics.len());
-        // Once for the request, and only if a redirect is ever considered.
-        let mut served = None;
-        // ONE decompression budget for the request (#596, review): every
-        // compressed batch of every partition entry draws it down, so a
-        // request may expand to no more than one uncompressed field carries,
-        // however many entries (repeated ones included) it lists.
-        let mut budget = crate::wire::MAX_FIELD_BYTES;
         for topic in request.topics {
             let mut partitions = Vec::with_capacity(topic.partitions.len());
             for partition in topic.partitions {
@@ -2930,9 +3022,7 @@ impl Gateway {
                             &topic.name,
                             partition.index,
                             partition.records.as_deref(),
-                            deadline,
-                            &mut served,
-                            &mut budget,
+                            &mut run,
                         )
                         .await
                     }
@@ -2972,10 +3062,15 @@ impl Gateway {
         topic: &str,
         partition: i32,
         records: Option<&[u8]>,
-        deadline: tokio::time::Instant,
-        served: &mut Option<Result<Vec<String>, ErrorCode>>,
-        budget: &mut usize,
+        run: &mut ProduceRun,
     ) -> Result<crate::bridge::Appended, (ErrorCode, String)> {
+        let ProduceRun {
+            deadline,
+            served,
+            budget,
+            pipelined,
+        } = run;
+        let deadline = *deadline;
         if !self.leads(partition) {
             return Err((
                 self.not_ours_for(topic, partition, served, deadline).await,
@@ -3034,7 +3129,11 @@ impl Gateway {
             // hold the request past its timeout. A decode that outlives the
             // deadline runs on, counted by the drain; its result is dropped
             // and nothing is appended.
-            let decode = self.jobs.blocking(move || split_batches(&owned, left));
+            let slot = pipelined.as_ref().and_then(|set| set.slot.clone());
+            let decode = self.jobs.blocking(move || {
+                let _slot = slot;
+                split_batches(&owned, left)
+            });
             let Ok(joined) = tokio::time::timeout_at(deadline, decode).await else {
                 *budget = 0;
                 return Err((
@@ -3133,7 +3232,7 @@ impl Gateway {
         // a ticket, a finished append could find the entry idle and remove
         // it, and a second entry for the same producer would be a second
         // queue running beside the first.
-        let ordered = sequenced.map(|sequenced| {
+        let place = sequenced.map(|sequenced| {
             let key: ProducerKey = (
                 kafka_topic.clone(),
                 sequenced.producer_id,
@@ -3149,25 +3248,34 @@ impl Gateway {
             (key, entry, ticket)
         });
         let order = Arc::clone(&self.producer_order);
+        let pipelined = pipelined.take();
         let append = self.jobs.blocking(move || {
-            let turn = ordered
-                .as_ref()
-                .map(|(_, turnstile, ticket)| turnstile.wait_turn(*ticket));
-            let outcome = resolved
-                .backend
-                .produce(&resolved.backend_topic, &batches, sequenced);
-            drop(turn);
-            if let Some((key, turnstile, _)) = ordered {
-                // Under the map lock, so a set arriving now either finds the
-                // entry and takes a ticket (and it stays) or finds none.
-                let mut order = order
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if turnstile.idle() {
-                    order.remove(&key);
+            let mut in_line = place.map(|(key, turnstile, ticket)| InLine {
+                turn: Some(turnstile.wait_turn(ticket)),
+                order,
+                key,
+                turnstile,
+            });
+            let (backend, topic) = (resolved.backend, resolved.backend_topic);
+            match pipelined {
+                // The turn is held until the set is done.
+                None => backend.produce(&topic, &batches, sequenced),
+                // Here only until the backend says that the next one may come,
+                // or is done without having said so.
+                Some(pipeline::Pipelined {
+                    ordered,
+                    slot: _slot,
+                }) => {
+                    let mut ordered = Some(ordered);
+                    backend.produce_ordered(&topic, &batches, sequenced, &mut || {
+                        drop(in_line.take());
+                        if let Some(ordered) = ordered.take() {
+                            // Nobody listens when the session has ended.
+                            let _ = ordered.send(());
+                        }
+                    })
                 }
             }
-            outcome
         });
         match tokio::time::timeout_at(deadline, append).await {
             Ok(Ok(Ok(appended))) => Ok(appended),
@@ -5182,7 +5290,7 @@ pub(crate) mod tests {
         assert_eq!(d.array_len("partitions").unwrap(), Some(0));
     }
 
-    fn request(key: i16, version: i16, correlation: i32, body: &[u8]) -> Vec<u8> {
+    pub(super) fn request(key: i16, version: i16, correlation: i32, body: &[u8]) -> Vec<u8> {
         let mut e = Encoder::new();
         e.i16(key);
         e.i16(version);
@@ -5194,7 +5302,7 @@ pub(crate) mod tests {
 
     /// Send one request; `None` when the gateway closed the connection
     /// instead of answering.
-    async fn exchange(socket: &mut TcpStream, bytes: &[u8]) -> Option<Vec<u8>> {
+    pub(super) async fn exchange(socket: &mut TcpStream, bytes: &[u8]) -> Option<Vec<u8>> {
         socket.write_all(bytes).await.unwrap();
         let len = socket.read_i32().await.ok()?;
         let mut body = vec![0_u8; len as usize];
@@ -5216,7 +5324,7 @@ pub(crate) mod tests {
         Some(reply[4..].to_vec())
     }
 
-    fn batch_bytes(values: &[&str], headers: bool) -> Vec<u8> {
+    pub(super) fn batch_bytes(values: &[&str], headers: bool) -> Vec<u8> {
         let records: Vec<Record> = values
             .iter()
             .enumerate()
@@ -5237,7 +5345,7 @@ pub(crate) mod tests {
 
     /// A batch as an idempotent producer sends it: its id, epoch and base
     /// sequence in the batch header.
-    fn sequenced_batch_bytes(
+    pub(super) fn sequenced_batch_bytes(
         values: &[&str],
         producer_id: i64,
         producer_epoch: i16,
@@ -5284,7 +5392,7 @@ pub(crate) mod tests {
 
     /// [`produce_body`] with the client's `timeout_ms` given: for a test
     /// whose request does more work than the 1.5 s default is meant for.
-    fn produce_body_within(
+    pub(super) fn produce_body_within(
         topic: &str,
         partition: i32,
         acks: i16,
@@ -5305,7 +5413,7 @@ pub(crate) mod tests {
     }
 
     /// (error code, base offset, message) of the first partition.
-    fn read_produce(reply: &[u8], version: i16) -> (i16, i64, Option<String>) {
+    pub(super) fn read_produce(reply: &[u8], version: i16) -> (i16, i64, Option<String>) {
         let mut d = Decoder::new(reply);
         d.array_len("topics").unwrap();
         d.string("topic").unwrap();
@@ -5328,7 +5436,7 @@ pub(crate) mod tests {
         (error, base, message)
     }
 
-    fn fetch_body(
+    pub(super) fn fetch_body(
         version: i16,
         topic: &str,
         partition: i32,
@@ -5385,7 +5493,7 @@ pub(crate) mod tests {
     }
 
     /// (error, high watermark, records bytes) of the first partition.
-    fn read_fetch(reply: &[u8], version: i16) -> (i16, i64, Vec<u8>) {
+    pub(super) fn read_fetch(reply: &[u8], version: i16) -> (i16, i64, Vec<u8>) {
         read_fetch_all(reply, version).remove(0)
     }
 

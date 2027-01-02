@@ -67,6 +67,7 @@ vtop_broker_sessions_active gauge role
 vtop_broker_sessions_failed_total counter
 vtop_broker_sessions_refused_total counter reason
 vtop_kafka_gateway_serving gauge
+vtop_kafka_produce_waited_total counter
 vtop_kafka_requests_refused_total counter api,reason
 vtop_kafka_sessions_failed_total counter
 vtop_listener_connections_failed_total counter plane

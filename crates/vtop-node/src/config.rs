@@ -172,6 +172,12 @@ pub struct KafkaGatewayConfig {
     /// holder after a failover with no restart and no config change.
     #[serde(default)]
     pub brokers: Vec<KafkaBrokerEntry>,
+    /// How many produce requests of one client connection may be in the broker
+    /// at a time (#596): 1, the default, to 5. Above 1 an idempotent producer
+    /// does not wait out a quorum round between its requests. Kafka's own
+    /// idempotent producers send no more than 5 ahead.
+    #[serde(default = "default_kafka_max_in_flight_produce")]
+    pub max_in_flight_produce: usize,
 }
 
 /// One member of a candidate replica set as a Kafka broker (#751).
@@ -1091,6 +1097,13 @@ fn default_kafka_max_fetch_wait_ms() -> u64 {
     5_000
 }
 
+fn default_kafka_max_in_flight_produce() -> usize {
+    1
+}
+
+/// As many as Kafka lets an idempotent producer have unanswered.
+const KAFKA_MAX_IN_FLIGHT_PRODUCE: usize = 5;
+
 /// The gateway's own refusals (#225), judged from the config before a port
 /// is bound: a leader, a standalone node or a candidate serves one (a static
 /// follower never holds the range), and its listener stays on loopback
@@ -1135,6 +1148,15 @@ pub fn refuse_kafka_gateway_misuse(
             "`kafka.node_id: {}` is above 255: the id is the low byte of every idempotent \
              producer id this gateway mints (#457), so ids must be 0..=255. Use a smaller id",
             kafka.node_id
+        ));
+    }
+    if !(1..=KAFKA_MAX_IN_FLIGHT_PRODUCE).contains(&kafka.max_in_flight_produce) {
+        return Err(format!(
+            "`kafka.max_in_flight_produce: {}` is outside 1..={KAFKA_MAX_IN_FLIGHT_PRODUCE}: it is \
+             how many produce requests of one connection may be in the broker at a time, and an \
+             idempotent Kafka producer sends no more than {KAFKA_MAX_IN_FLIGHT_PRODUCE} ahead. \
+             Use 1 for one at a time, which is the default",
+            kafka.max_in_flight_produce
         ));
     }
     if kafka.advertised_port == Some(0) {
@@ -2088,6 +2110,7 @@ mod transport_tests {
             producer_id: None,
             topics: Vec::new(),
             brokers: Vec::new(),
+            max_in_flight_produce: 1,
         };
         assert!(refuse_kafka_gateway_misuse(DataRole::Leader, None).is_ok());
         assert!(refuse_kafka_gateway_misuse(
@@ -2157,6 +2180,31 @@ mod transport_tests {
             .contains("advertised_port: 0"));
     }
 
+    /// #596: one request at a time unless the operator says more, and no more
+    /// than a client sends ahead.
+    #[test]
+    fn a_kafka_gateway_takes_one_to_five_produce_requests_of_a_connection() {
+        let listen = "listen: \"127.0.0.1:9092\"\n";
+        let kafka = |line: &str| -> KafkaGatewayConfig {
+            serde_yaml::from_str(&format!("{listen}{line}")).unwrap()
+        };
+        assert_eq!(kafka("").max_in_flight_produce, 1, "the default");
+        for count in 1..=5 {
+            let kafka = kafka(&format!("max_in_flight_produce: {count}"));
+            assert_eq!(kafka.max_in_flight_produce, count);
+            assert!(refuse_kafka_gateway_misuse(DataRole::Leader, Some(&kafka)).is_ok());
+        }
+        for count in [0, 6, 100] {
+            let kafka = kafka(&format!("max_in_flight_produce: {count}"));
+            let refused = refuse_kafka_gateway_misuse(DataRole::Leader, Some(&kafka)).unwrap_err();
+            assert!(
+                refused.contains(&format!("max_in_flight_produce: {count}"))
+                    && refused.contains("1..=5"),
+                "{refused}"
+            );
+        }
+    }
+
     fn member(n: u128) -> FollowerPeerConfig {
         FollowerPeerConfig {
             node_uuid: Uuid::from_u128(n),
@@ -2193,6 +2241,7 @@ mod transport_tests {
                 broker(2, 2, "kafka-2.example", 9092),
                 broker(3, 3, "kafka-3.example", 9092),
             ],
+            max_in_flight_produce: 1,
         }
     }
 
@@ -2375,6 +2424,7 @@ mod transport_tests {
             producer_id: None,
             topics: Vec::new(),
             brokers: Vec::new(),
+            max_in_flight_produce: 1,
         };
         // Each peer at its own endpoint: two brokers are two servers, and a
         // topology that says otherwise is refused below on its own.
@@ -2913,6 +2963,7 @@ mod transport_tests {
             producer_id: None,
             topics: Vec::new(),
             brokers: Vec::new(),
+            max_in_flight_produce: 1,
         };
         assert!(kafka_topics(&base).is_ok());
         let native = KafkaGatewayConfig {
@@ -3200,6 +3251,7 @@ mod transport_tests {
             producer_id: None,
             topics: Vec::new(),
             brokers: Vec::new(),
+            max_in_flight_produce: 1,
         };
         let derived = kafka_producer_id(principal, &kafka).unwrap();
         assert_ne!(derived, principal);

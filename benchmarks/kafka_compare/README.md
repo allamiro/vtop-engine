@@ -131,13 +131,16 @@ python3 benchmarks/kafka_compare/run.py --group-commit off,on
   and the milliseconds per request in each phase, all for `on`: with group commit off the node exports no
   request count, so the off runs' phase totals stay in `environment.json`. The report refuses an entry `run.py`
   would not write.
-- **Where it can show.** One producer never has two requests in the broker (the gateway answers a Produce
-  request before reading the next from that connection, and its bridge queues an idempotent producer's record
-  sets one after another), so at `--producers 1` every group is one request and on and off should measure the
-  same, as they did at 1 producer and 1 partition in the first AWS round on v0.11.1. Run the ablation at
+- **Where it can show.** At the default of `kafka.max_in_flight_produce: 1` one producer never has two requests
+  in the broker (the gateway answers a Produce request before reading the next from that connection), so at
+  `--producers 1` every group is one request and on and off should measure the same, as they did at 1 producer
+  and 1 partition in the first AWS round on v0.11.1. Run the ablation at
   several producers on one partition (`--producers 2`, `4`, `16`, one run each). Partitions do not merge: each
-  is its own range with its own coordinator. Pipelining one producer's requests, the only change that could
-  move the 1-producer cell, is not built.
+  is its own range with its own coordinator. With the key above 1 one idempotent producer can have up to five
+  requests in the broker, and then its groups can be larger than one. `run.py` does
+  not set the key and has no column for it. To measure it, add `max_in_flight_produce: 5` as the last line of
+  `vtop/leader.yaml` (the file ends in its `kafka:` section) and give the run its own run id: the file is
+  recorded whole in `environment.json` under `configs.vtop_leader`, which is where a reader sees the setting.
 
 The only knob exposed for the ablation is `enabled`. `group_commit.max_delay_ms`, `max_records`, `max_bytes` and
 `max_pending_requests` stay at the node's defaults (natural batching, the plan's decision D1), so the run

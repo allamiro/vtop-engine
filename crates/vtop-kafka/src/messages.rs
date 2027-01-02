@@ -312,7 +312,7 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    pub fn as_i16(self) -> i16 {
+    pub const fn as_i16(self) -> i16 {
         self as i16
     }
 

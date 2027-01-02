@@ -81,6 +81,11 @@ use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 use vtop_log::env::{Env, OpenMode, Storage, StorageFile};
+/// How many of a producer's newest records the log can still recognise when
+/// they are sent again. What is older is refused, and reads as delivered, so a
+/// caller that hands the broker several sets of a producer at once bounds them
+/// by this (#596).
+pub use vtop_log::PRODUCER_SEQUENCE_WINDOW;
 use vtop_log::{AppendOutcome, Durability, LogRecord, SegmentSet};
 use vtop_meta::{
     CommandEnvelope, MetaKey, MetaStateMachine, MetaValue, MetadataCommand, MetadataError,
@@ -2984,12 +2989,41 @@ impl LocalBroker {
         self.handle_with_connection(role, frame, None)
     }
 
+    /// [`Self::handle`], calling `on_queued` once a produce request has its
+    /// place in the group commit's queue (#596). A request queued after that
+    /// call is appended after this one, so the caller may send the same
+    /// producer's next request then, without waiting for this one's answer.
+    ///
+    /// It is called at most once, on this thread, before the answer exists.
+    /// It is never called when nothing fixed the request's place: a request
+    /// refused before it was queued (not the leader, out of budget, a full
+    /// queue), a broker without a group commit, and any other kind of
+    /// request. Then the return of this call is the only signal.
+    pub fn handle_ordered(
+        &self,
+        role: Role,
+        frame: WireFrame,
+        on_queued: impl FnOnce(),
+    ) -> WireFrame {
+        self.handle_frame(role, frame, None, on_queued)
+    }
+
     /// Handle a frame while charging an optional per-session connection budget.
     pub fn handle_with_connection(
         &self,
         role: Role,
         frame: WireFrame,
         conn: Option<&ConnectionBudget>,
+    ) -> WireFrame {
+        self.handle_frame(role, frame, conn, || {})
+    }
+
+    fn handle_frame(
+        &self,
+        role: Role,
+        frame: WireFrame,
+        conn: Option<&ConnectionBudget>,
+        on_queued: impl FnOnce(),
     ) -> WireFrame {
         let WireFrame {
             request_id,
@@ -2998,7 +3032,7 @@ impl LocalBroker {
         } = frame;
         match message {
             Message::ProduceRequest(request) => {
-                self.handle_produce(role, request_id, stream_id, request, conn)
+                self.handle_produce(role, request_id, stream_id, request, conn, on_queued)
             }
             Message::FetchRequest(request) => {
                 if role != Role::Consumer {
@@ -3243,6 +3277,7 @@ impl LocalBroker {
         stream_id: u64,
         request: vtop_protocol::ProduceRequest,
         conn: Option<&ConnectionBudget>,
+        on_queued: impl FnOnce(),
     ) -> WireFrame {
         if role != Role::Producer {
             return error(
@@ -3266,7 +3301,7 @@ impl LocalBroker {
             // Staged (#752, E3): the next group's local append and fsync
             // run while this group replicates, and the replicate-and-commit
             // stages run one at a time, in offset order.
-            let frame = coordinator.enqueue_and_wait_staged(queued, |batch, stage| {
+            let frame = coordinator.enqueue_and_wait_ordered(queued, on_queued, |batch, stage| {
                 self.flush_admitted(batch, &[], Some(stage))
             });
             drop(reservation);

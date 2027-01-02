@@ -247,6 +247,7 @@ fn kafka_gateway_config(
             .collect(),
         cluster_id: Some(config.cluster_id.to_string()),
         max_fetch_wait: Duration::from_millis(kafka.max_fetch_wait_ms),
+        max_in_flight_produce: kafka.max_in_flight_produce,
         ..vtop_kafka::GatewayConfig::default()
     }
 }
@@ -1408,6 +1409,7 @@ pub async fn serve(
     // (#457 slice 3): judged HERE, where every entry point passes — the
     // colocated role calls this directly and would otherwise bind and
     // advertise an invalid one (review).
+    refuse_kafka_gateway_misuse(config.role, config.kafka.as_ref())?;
     if let Some(kafka) = config.kafka.as_ref() {
         crate::config::kafka_partitions(kafka)?;
         crate::config::kafka_topics(kafka)?;
@@ -6380,6 +6382,33 @@ mod tests {
         let tail = dir.path().join("00000000000000000000.active");
         let refused = seal_active(&tail).await.expect_err("a node has it");
         assert!(refused.contains("another process holds"), "{refused}");
+    }
+
+    /// A caller that enters at `serve`, and not at `run`, gets the same refusal of
+    /// a gateway setting, before anything is made or bound.
+    #[tokio::test]
+    async fn serve_refuses_a_gateway_setting_that_run_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let config = format!(
+            "role: standalone\nnode_uuid: aaaaaaaa-0000-0000-0000-0000000000a1\n\
+             cluster_id: aaaaaaaa-0000-0000-0000-0000000000c0\n\
+             data_dir: \"{}\"\nfencing_epoch: 1\n\
+             range: {{ topic: telemetry, topic_epoch: 1, \
+             range_id: aaaaaaaa-0000-0000-0000-0000000000b1, range_generation: 0 }}\n\
+             segment_id: aaaaaaaa-0000-0000-0000-0000000000d1\n\
+             native_listen: \"127.0.0.1:0\"\nnative_transport: plaintext\n\
+             principal_id: aaaaaaaa-0000-0000-0000-0000000000a1\n\
+             kafka: {{ listen: \"127.0.0.1:0\", topic: telemetry, max_in_flight_produce: 6 }}\n",
+            data.display()
+        );
+        let config = serde_yaml::from_str(&config).unwrap();
+        let observability = NodeObservability::new("data", "a1").unwrap();
+        let (_told, stop) = tokio::sync::watch::channel(true);
+        let refused = serve(config, &observability, None, stop).await;
+        let refused = refused.expect_err("6 is more than a producer sends ahead");
+        assert!(refused.contains("max_in_flight_produce: 6"), "{refused}");
+        assert!(!data.exists(), "refused before its directory is made");
     }
 
     /// The role is told to stop and ends, or is dropped. The process goes on, and what

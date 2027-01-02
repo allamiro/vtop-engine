@@ -558,6 +558,59 @@ Helm chart renders it for a replicated range when `data.kafka.enabled` is set
 | Key | Default | Meaning |
 |---|---|---|
 | `kafka.brokers` | - | Candidates only, and required there. Every member of `peers` as a Kafka broker, `{ node_uuid, node_id, host, port }`, this node included at its own `kafka.node_id`; the same list on every member. Metadata lists them all and names whichever member holds the lease as the partition's leader, and FindCoordinator names it as the group coordinator, so a client bootstrapped from any member follows a failover with no restart. Ids are unique in 0..=255 and endpoints are distinct. A candidate does not take `kafka.partitions` or `kafka.topics`. |
+| `kafka.max_in_flight_produce` | 1 | How many produce requests of one client connection may be in the broker at a time, 1 to 5. See [below](#several-produce-requests-of-one-connection). |
+
+#### Several produce requests of one connection
+
+A Kafka producer sends up to five requests without waiting for an answer. At
+the default of `kafka.max_in_flight_produce: 1` the gateway still takes them one
+after another, and each waits for its own fsync and its own round to the
+followers. With the key at 5 an idempotent producer's requests are in the broker
+together and share those. That gains most where a flush takes long and few
+producers write. The Helm chart has no value for this key yet.
+
+What the key does not change:
+
+- A record is acknowledged when a quorum holds it, and not before.
+- The records of an idempotent producer are in the log in the order it sent
+  them, each once. A producer without idempotence has neither promise, with the
+  key or without it: what it sends again is in the log again.
+- Answers come in the order of the requests.
+
+It works for producers with `enable.idempotence=true` (the default of newer
+Java clients) whose requests carry one partition each, which is so when the
+node is the broker of one partition. Requests of other producers go one at a
+time, as they did: without sequence numbers the log could not tell a request that
+is sent again from a new one. Group commit has to be on, as it is by default:
+without it the broker takes one request at a time, and the key gains nothing.
+
+When a request fails in a way the client tries again (`REQUEST_TIMED_OUT`,
+`NOT_LEADER_OR_FOLLOWER`), the ones behind it are told to try again as well, and
+not that they are out of order. The client sends them all again, in order. The
+node has two lines for it. A request it held back before the log saw it is a WARN
+line that starts with "native produce held", at the default of 1 as well. A
+request the log had refused as out of order is an INFO line that starts with
+"kafka produce told to retry". Both name the sequence that is missing, and there
+is one for each request, so a longer outage writes many of the first.
+
+Limits:
+
+- All requests of a connection that are under way are no larger together than
+  one request may be (32 MiB). That counts the bytes on the wire. Compressed
+  batches take more memory once they are unpacked: each request may unpack to
+  16 MiB, so five of them to 80 MiB where one at a time takes 16. Each request
+  under way also holds a thread.
+- The requests of one producer that are under way together span no more than
+  65,536 records, the number the log can still recognise when they are sent
+  again. A single request with more records than that goes by itself.
+- Over all connections the gateway takes 128 requests beside others. A
+  connection that finds no room goes on one request at a time, and
+  `vtop_kafka_produce_waited_total` counts that.
+
+Set the key on every candidate of a range, and only once they all run a version
+that knows it: an older node does not start with a key it does not know. Take it
+out again before you go back to an older version. It changes nothing on disk or
+between the nodes, and it may differ from node to node for a while.
 
 #### The lowest client versions for a consumer group
 
