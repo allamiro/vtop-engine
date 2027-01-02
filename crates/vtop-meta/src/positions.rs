@@ -12,10 +12,12 @@
 //! report changes; `positions/model.rs` searches the orders of events that it
 //! has to survive.
 //!
-//! A candidate reads them after it has fenced a majority, and measures its own log
-//! against them ([`RangeReplicaPositionsRecord::standing_of`]).
+//! A candidate reads them once it holds its grant, when no older leader can add to
+//! them, and before it fences anybody, and measures its own log against them
+//! ([`RangeReplicaPositionsRecord::standing_of`]).
 
-use crate::command::{MetadataError, MAX_TRANSITION_QUORUM};
+use crate::command::{MetadataError, PromotionOutcome, MAX_TRANSITION_QUORUM};
+use crate::state::TransitionOutcome;
 use crate::wire::{put_i64, put_u16, put_u64, put_uuid, CodecError, Reader};
 use uuid::Uuid;
 
@@ -365,6 +367,23 @@ impl RangeReplicaPositionsRecord {
         }
     }
 
+    /// Whether nothing here speaks against a log that ends at `log_end`, so that other
+    /// replicas may discard what its history shows to be replaced.
+    ///
+    /// Where the epoch at the mark is not known, [`Self::standing_of`] has the offset
+    /// alone. Then a position that an inheriting leader named counts here as well. It
+    /// may be another name for the same record, but a record that was discarded does
+    /// not come back.
+    pub fn agrees_with(&self, log_end: u64, epoch_of: EpochOf<'_>) -> bool {
+        let differs = |place: &RecordedOffset| {
+            let own = place.offset.checked_sub(1).and_then(epoch_of);
+            place.epoch != 0 && own.is_some_and(|own| own != place.epoch)
+        };
+        let mut places = self.positions.iter().map(|position| &position.confirmed);
+        self.standing_of(log_end, Some(epoch_of)) == Standing::HoldsTheMark
+            && (self.mark.epoch != 0 || !places.any(differs))
+    }
+
     pub(crate) fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
         if self.positions.len() > MAX_RECORDED_POSITIONS {
             return Err(CodecError::BoundExceeded {
@@ -431,6 +450,57 @@ impl RangeReplicaPositionsRecord {
                 position.confirmed.is_valid(self.reported_under)
                     && position.confirmed.offset <= self.mark.offset
             })
+    }
+}
+
+/// The boundary that each promotion in `chain` published, with its epoch. Where an
+/// operator accepted that records are lost, the range began again, and what was
+/// published before binds nobody. `chain`: the outcome of each epoch, in their order.
+pub fn published_boundaries<'a>(
+    chain: impl IntoIterator<Item = (u64, &'a TransitionOutcome)>,
+) -> Vec<(u64, u64)> {
+    let mut published = Vec::new();
+    for (epoch, outcome) in chain {
+        let TransitionOutcome::Reported { outcome, .. } = outcome else {
+            continue;
+        };
+        let PromotionOutcome::Established {
+            boundary_offset, ..
+        } = outcome
+        else {
+            continue;
+        };
+        let accepts_a_loss = |used: &crate::PromotionAttestation| used.accepted_mark.is_some();
+        if outcome.attestation().is_some_and(accepts_a_loss) {
+            published.clear();
+        }
+        published.extend(boundary_offset.map(|boundary| (epoch, boundary)));
+    }
+    published
+}
+
+/// The highest of them, and the first promotion that published it.
+pub fn published_through(published: &[(u64, u64)]) -> Option<(u64, u64)> {
+    let highest = |best: (u64, u64), next: (u64, u64)| if next.1 > best.1 { next } else { best };
+    published.iter().copied().reduce(highest)
+}
+
+/// Up to where records of a range were acknowledged, as far as metadata knows: what
+/// an operator gives up by [`crate::MetadataCommand::AcceptLostRecords`]. A replica
+/// that ends below either cannot lead, so it is the higher one of the recorded mark and
+/// the boundaries in `published`. A boundary has the epoch of the promotion that
+/// published it. Offset and epoch 0 if there is neither.
+pub fn acknowledged_through(
+    recorded: Option<&RangeReplicaPositionsRecord>,
+    published: &[(u64, u64)],
+) -> ConfirmedOffset {
+    let mark = recorded.map_or_else(ConfirmedOffset::default, |record| ConfirmedOffset {
+        offset: record.mark.offset,
+        epoch: record.mark.epoch,
+    });
+    match published_through(published) {
+        Some((epoch, offset)) if offset > mark.offset => ConfirmedOffset { offset, epoch },
+        _ => mark,
     }
 }
 
@@ -591,6 +661,12 @@ mod tests {
         record.mark.epoch = 0;
         record.positions[0].confirmed = record.mark;
         assert_eq!(standing(&record, &[(4, 0)]), Standing::HoldsTheMark);
+        // Node 12 confirmed a record of epoch 4, whoever wrote it. A log with another
+        // name there makes nobody discard anything. One that begins later says nothing.
+        let agrees = |own: u64| record.agrees_with(600, &|at| (at >= own).then_some(own));
+        assert!(agrees(4));
+        assert!(!agrees(3));
+        assert!(agrees(400));
 
         // The position of node 12 is another leader's name for the record, and so
         // no proof. The writer's own word is, whatever is known of the mark.

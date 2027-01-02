@@ -1879,12 +1879,13 @@ impl MetaStateMachine {
         }
         // An operator accepts the loss that was shown, not a greater one.
         if let Some(accepted) = accepted_mark {
-            let recorded = self.recorded_mark(topic_uuid, range_uuid);
-            if accepted != recorded {
+            let known = self.acknowledged_through(topic_uuid, range_uuid);
+            if accepted != known {
                 return reject(MetadataError::invalid_transition(format!(
-                    "the loss of records up to offset {} of epoch {} was accepted, but the \
-                     range's recorded mark is {} of epoch {}; read it again and decide on that",
-                    accepted.offset, accepted.epoch, recorded.offset, recorded.epoch
+                    "the loss of records up to offset {} of epoch {} was accepted, but this \
+                     range's records are known to be acknowledged up to {} of epoch {}; read it \
+                     again and decide on that",
+                    accepted.offset, accepted.epoch, known.offset, known.epoch
                 )));
             }
         }
@@ -1908,6 +1909,17 @@ impl MetaStateMachine {
         MetadataResponse::Ack {
             generation: fencing_epoch,
         }
+    }
+
+    /// What an operator has to accept the loss of: see
+    /// [`crate::positions::acknowledged_through`]. It reads the whole chain of the
+    /// range, for a command that an operator sends.
+    fn acknowledged_through(&self, topic_uuid: Uuid, range_uuid: Uuid) -> ConfirmedOffset {
+        let chain = self.range_transitions(topic_uuid, range_uuid, 1, usize::MAX);
+        let outcomes = chain.iter().map(|it| (it.epoch_to, &it.outcome));
+        let published = crate::positions::published_boundaries(outcomes);
+        let recorded = self.range_replica_positions(topic_uuid, range_uuid);
+        crate::positions::acknowledged_through(recorded, &published)
     }
 
     /// The range's recorded mark; offset and epoch 0 when none is recorded.

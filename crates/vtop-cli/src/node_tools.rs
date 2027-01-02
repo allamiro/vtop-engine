@@ -157,10 +157,15 @@ pub enum NodeCommand {
     /// under `promote-unproven` (the refusal `below_published`). So bring back a
     /// replica that holds them first: nothing is lost then. If their disks are
     /// gone for good, copy every replica's data directory aside, delete no file,
-    /// and accept the loss for the replica that holds the most. At its next
+    /// and accept the loss for the replica that lacks the fewest. At its next
     /// promotion it leads with what it has, and the range begins again from
-    /// there. The others are then brought in line with it, and discard what it
-    /// does not have.
+    /// there. The others follow it. They discard records that it does not have,
+    /// but none that they know to be acknowledged: a replica with such records
+    /// does not follow, and has to be rebuilt from the new leader
+    /// (`vtopctl node repair --seal-tail`).
+    ///
+    /// No command is printed, and no loss is accepted, while the range is led
+    /// or a replica in --replicas holds the mark.
     ///
     /// The loss is accepted for the mark in --accepted-mark only. Metadata
     /// refuses it if more was confirmed since. Needs metadata feature level 12.
@@ -395,7 +400,8 @@ pub(crate) async fn epoch_vectors(
     Ok(vectors)
 }
 
-/// Where each replica's durable log ends, or why it did not say.
+/// Where each replica's durable log ends, or why it did not say. Records that it
+/// holds in dispute with the last candidate are not in that number.
 pub(crate) async fn durable_ends(
     path: &Path,
     timeout: Duration,

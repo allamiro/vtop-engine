@@ -12,6 +12,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
+use vtop_broker::replication::{ReplicaPeerHandler, ReplicaPeerServer};
 use vtop_log::env::Env;
 use vtop_meta::command::CommandEnvelope;
 use vtop_meta::transport::{
@@ -22,6 +23,10 @@ use vtop_meta::{
     start_meta_node, AnswerLineage, ConfirmedOffset, FollowerPosition, MetaNode, MetaNodeTimers,
     MetadataCommand, MetadataError, MetadataResponse, PeerDirectory, PromotionOutcome,
     QuorumAnswer, REPLICA_POSITIONS_FEATURE_LEVEL,
+};
+use vtop_protocol::{
+    CommittedHwmUpdate, ErrorCode, RangeIdentity, ReplicaAppendRequest, ReplicaAppendResponse,
+    ReplicaEpochStart, ReplicaStatusResponse,
 };
 
 const TOPIC: Uuid = Uuid::from_u128(0x70);
@@ -371,8 +376,28 @@ async fn a_loss_is_accepted_for_the_mark_that_was_shown_and_audited() {
     .await;
     node.is_led().await;
     node.accepted(renewal(500, 520)).await;
+
+    // The range is led, so nothing is lost, and nothing is accepted for later.
+    let text = stdout(&run(&[]).await);
+    assert!(
+        text.contains(&format!("{LEADER} leads the range at epoch 1")),
+        "{text}"
+    );
+    assert!(!text.contains("--accepted-mark"), "{text}");
+    let said = refused(run(&with("500@1")).await);
+    assert!(said.contains("so there is no loss to accept"), "{said}");
+    assert_eq!(live().await, None);
+
+    node.accepted(MetadataCommand::ReleaseRangeLease {
+        env: env(),
+        topic_uuid: TOPIC,
+        range_uuid: RANGE,
+        expected_fencing_epoch: 1,
+    })
+    .await;
     let text = stdout(&run(&[]).await);
     for part in [
+        "nobody holds the lease",
         "mark offset 500 epoch 1",
         &format!("{FOLLOWER} offset 480 epoch 1"),
         "--accepted-mark 500@1 --i-accept-data-loss",
@@ -388,7 +413,7 @@ async fn a_loss_is_accepted_for_the_mark_that_was_shown_and_audited() {
     let printed = String::from_utf8_lossy(&wrong.stdout).into_owned();
     refused(wrong);
     assert!(
-        printed.contains("the range's recorded mark is 500 of epoch 1"),
+        printed.contains("known to be acknowledged up to 500 of epoch 1"),
         "{printed}"
     );
     assert_eq!(live().await, None);
@@ -425,15 +450,198 @@ async fn a_loss_is_accepted_for_the_mark_that_was_shown_and_audited() {
     assert_eq!(params["operator"], "oncall");
     assert_eq!(params["accepted_mark"], "500");
     assert_eq!(params["accepted_mark_epoch"], "1");
-    // The run without the mark and the one without the word, both before sending.
+    // The run while the range was led, the one without the mark and the one without the
+    // word, all before sending.
     let unsent = of("refused");
-    assert_eq!(unsent.len(), 2, "{log}");
-    assert_eq!(unsent[1]["params"]["accepted_mark"], "500", "{log}");
+    assert_eq!(unsent.len(), 3, "{log}");
+    for at in [0, 2] {
+        assert_eq!(unsent[at]["params"]["accepted_mark"], "500", "{log}");
+    }
     assert_eq!(
         of("failure").len(),
         2,
         "the level and the wrong mark: {log}"
     );
+}
+
+/// A replica that says what it holds, and does nothing else.
+struct Says {
+    node_uuid: Uuid,
+    end: u64,
+    history: Vec<ReplicaEpochStart>,
+}
+
+type Refusal = (ErrorCode, String);
+
+fn only_says() -> Refusal {
+    (
+        ErrorCode::InvalidRequest,
+        "it only says what it holds".to_owned(),
+    )
+}
+
+impl ReplicaPeerHandler for Says {
+    fn node_id(&self) -> Uuid {
+        self.node_uuid
+    }
+    fn apply_append(
+        &self,
+        _peer: Option<Uuid>,
+        _request: &ReplicaAppendRequest,
+    ) -> Result<ReplicaAppendResponse, Refusal> {
+        Err(only_says())
+    }
+    fn apply_append_batch(
+        &self,
+        _peer: Option<Uuid>,
+        _requests: &[ReplicaAppendRequest],
+    ) -> Result<ReplicaAppendResponse, Refusal> {
+        Err(only_says())
+    }
+    fn observe_hwm(
+        &self,
+        _peer: Option<Uuid>,
+        _update: &CommittedHwmUpdate,
+    ) -> Result<(), Refusal> {
+        Err(only_says())
+    }
+    fn status(&self, _range: &RangeIdentity) -> Result<ReplicaStatusResponse, Refusal> {
+        Ok(ReplicaStatusResponse {
+            local_committed_offset: self.end,
+            next_offset: self.end,
+        })
+    }
+    fn epoch_history(&self, _range: &RangeIdentity) -> Result<Vec<ReplicaEpochStart>, Refusal> {
+        Ok(self.history.clone())
+    }
+}
+
+/// A `vtopctl node status` config for replicas that hold so many records of epoch 1.
+/// They answer as long as the senders live.
+async fn replicas(
+    dir: &Path,
+    name: &str,
+    ends: &[(Uuid, u64)],
+) -> (String, Vec<tokio::sync::oneshot::Sender<()>>) {
+    let mut config = format!(
+        "range:\n  topic: events.v1\n  topic_epoch: 1\n  range_id: {RANGE}\n  \
+         range_generation: 1\ntransport: plaintext\nreplicas:\n"
+    );
+    let mut running = Vec::new();
+    for (node_uuid, end) in ends.iter().copied() {
+        let says = Says {
+            node_uuid,
+            end,
+            history: vec![ReplicaEpochStart {
+                epoch: 1,
+                start_offset: 0,
+            }],
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        config += &format!(
+            "  - node_uuid: {node_uuid}\n    addr: \"{addr}\"\n    server_name: replica\n"
+        );
+        let server = ReplicaPeerServer::plaintext(node_uuid, Arc::new(says));
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move { server.serve(listener, stopped).await });
+        running.push(stop);
+    }
+    let path = dir.join(name);
+    std::fs::write(&path, config).unwrap();
+    (path.to_str().unwrap().to_owned(), running)
+}
+
+/// The replicas are asked what they hold, in the preview and again before the loss is
+/// accepted. While one of them holds the mark there is no command to copy, and none is
+/// taken. An id that was used is not used for another loss.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loss_is_not_accepted_while_a_replica_that_is_asked_holds_the_mark() {
+    let node = start().await;
+    node.accepted(MetadataCommand::CreateTopic {
+        env: env(),
+        name: "events.v1".to_owned(),
+        topic_uuid: TOPIC,
+        root_range_uuid: RANGE,
+    })
+    .await;
+    node.accepted(MetadataCommand::SetFeatureLevel {
+        env: env(),
+        feature_level: REPLICA_POSITIONS_FEATURE_LEVEL,
+    })
+    .await;
+    node.is_led().await;
+    node.accepted(renewal(500, 520)).await;
+    let release = env();
+    let of_the_release = release.request_id.to_string();
+    node.accepted(MetadataCommand::ReleaseRangeLease {
+        env: release,
+        topic_uuid: TOPIC,
+        range_uuid: RANGE,
+        expected_fencing_epoch: 1,
+    })
+    .await;
+    let dir = node.dir.path();
+    let (both, _up) = replicas(dir, "both of them.yaml", &[(LEADER, 500), (FOLLOWER, 480)]).await;
+    let (short, _up_too) = replicas(dir, "short.yaml", &[(LEADER, 300), (FOLLOWER, 480)]).await;
+    let (topic, range) = (TOPIC.to_string(), RANGE.to_string());
+    let audit_log = dir.join("audit.log");
+    let run = |replica: Uuid, more: &[&str]| {
+        let mut args = vec!["node", "accept-lost-records"];
+        let replica = replica.to_string();
+        args.extend(["--meta-config", node.config.to_str().unwrap()]);
+        args.extend(["--topic", &topic, "--range", &range]);
+        args.extend(["--replica", &replica]);
+        args.extend(more);
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        let audit_log = audit_log.clone();
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            vtopctl(&args, &audit_log).await
+        }
+    };
+    let accept = ["--accepted-mark", "500@1", "--i-accept-data-loss"];
+    let holder = format!("{LEADER} holds the mark");
+
+    let text = stdout(&run(FOLLOWER, &["--replicas", &both]).await);
+    assert!(text.contains(&holder), "{text}");
+    assert!(!text.contains("To accept the loss"), "{text}");
+    let out = run(FOLLOWER, &[&accept[..], &["--replicas", &both]].concat()).await;
+    assert_eq!(out.status.code(), Some(1));
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(said.contains(&holder), "{said}");
+
+    let text = stdout(&run(FOLLOWER, &["--replicas", &short]).await);
+    for part in [
+        &format!("{LEADER} holds records up to offset 300 now, newest epoch 1"),
+        &format!("{FOLLOWER} ends at offset 480: at least 20 acknowledged record(s)"),
+        &format!("--replicas {short} --accepted-mark 500@1 --i-accept-data-loss"),
+    ] {
+        assert!(text.contains(part), "{part:?} is not in: {text}");
+    }
+    // Metadata answers the id of another request as it did then, and records nothing.
+    let with_id = [&accept[..], &["--request-id", &of_the_release]].concat();
+    let out = run(FOLLOWER, &with_id).await;
+    assert_eq!(out.status.code(), Some(1));
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(said.contains("metadata has no acceptance"), "{said}");
+
+    let id = Uuid::new_v4().to_string();
+    let with_id = [&accept[..], &["--replicas", &short, "--request-id", &id]].concat();
+    stdout(&run(FOLLOWER, &with_id).await);
+    // A run that got no answer is made again, and finds it recorded.
+    stdout(&run(FOLLOWER, &with_id).await);
+    let text = stdout(&run(FOLLOWER, &[]).await);
+    assert!(
+        text.contains(&format!(
+            "an accepted loss up to 500@1 is recorded for {FOLLOWER} as {id}"
+        )),
+        "{text}"
+    );
+    let out = run(LEADER, &with_id).await;
+    assert_eq!(out.status.code(), Some(1));
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(said.contains("was used for replica"), "{said}");
 }
 
 /// A metadata node of an older release knows no such read. That is not shown as

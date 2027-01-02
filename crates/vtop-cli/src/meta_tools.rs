@@ -3733,37 +3733,15 @@ impl EpochCrossCheck {
     }
 }
 
-/// The highest boundary that the promotions of `chain` published, and its epoch:
-/// what a later promotion is held to (#449). Where an operator accepted that records
-/// are lost, the range began again, and what was published before binds nobody (from
-/// v0.14.0).
+/// The boundaries that the promotions of `chain` published, since the last loss that an
+/// operator accepted: see [`vtop_meta::published_boundaries`].
+pub(crate) fn published_boundaries(chain: &[AdminTransitionView]) -> Vec<(u64, u64)> {
+    vtop_meta::published_boundaries(chain.iter().map(|view| (view.epoch_to, &view.outcome)))
+}
+
+/// The highest of them and its epoch: what a later promotion is held to (#449).
 pub(crate) fn published_through(chain: &[AdminTransitionView]) -> Option<(u64, u64)> {
-    let mut published: Option<(u64, u64)> = None;
-    for view in chain {
-        let TransitionOutcome::Reported { outcome, .. } = &view.outcome else {
-            continue;
-        };
-        let PromotionOutcome::Established {
-            boundary_offset,
-            attestation,
-            ..
-        } = outcome
-        else {
-            continue;
-        };
-        if attestation
-            .as_ref()
-            .is_some_and(|used| used.accepted_mark.is_some())
-        {
-            published = None;
-        }
-        if let Some(boundary) = *boundary_offset {
-            if published.is_none_or(|(_, highest)| boundary > highest) {
-                published = Some((view.epoch_to, boundary));
-            }
-        }
-    }
-    published
+    vtop_meta::published_through(&published_boundaries(chain))
 }
 
 /// How many epochs a record that covers more than one covers (#727); `None`

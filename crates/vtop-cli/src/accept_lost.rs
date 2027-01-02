@@ -8,13 +8,23 @@
 //! The command first only shows what would be lost, and changes nothing. To accept
 //! the loss it is run again with the mark that it showed. Metadata refuses any other
 //! one, so nobody gives up more than was shown.
+//!
+//! It offers no loss to accept where there may be none: a replica that it asked holds
+//! the mark, or somebody leads the range. What it says of a replica is by where its log
+//! ends and by its epoch history, as far as they tell. They do not show that a record is
+//! the acknowledged one, only that it may be another one.
 
-use crate::meta_tools::{published_through, ReplicaEpochVector};
+use crate::meta_tools::{published_boundaries, ReplicaEpochVector};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
-use vtop_meta::transport::AdminReadRangeReplicaPositionsResponse;
-use vtop_meta::{ConfirmedOffset, EpochOf, Standing};
+use vtop_broker::fencing_epochs::{compare_lineages, EpochStart, Lineage};
+use vtop_meta::transport::{
+    AdminLeaseView, AdminReadRangeReplicaPositionsResponse, AdminTransitionView,
+};
+use vtop_meta::{
+    ConfirmedOffset, EpochOf, PromotionAttestation, PromotionOutcome, Standing, TransitionOutcome,
+};
 use vtop_protocol::ReplicaEpochStart;
 
 /// What a copy of every directory is for, and what not to do meanwhile.
@@ -41,8 +51,8 @@ pub struct AcceptLostArgs {
     #[arg(long)]
     pub replica: Uuid,
     /// A `vtopctl node status` config that names the range's replicas: ask
-    /// each what it holds now, and compare --replica with what was
-    /// confirmed.
+    /// each what it holds now, and compare it with what was confirmed. With
+    /// --accepted-mark the same is asked again before anything is sent.
     #[arg(long)]
     pub replicas: Option<PathBuf>,
     /// Per-replica deadline for --replicas.
@@ -61,7 +71,8 @@ pub struct AcceptLostArgs {
     pub operator: Option<String>,
     /// The id of the acceptance [default: a new one, printed on stderr]. A
     /// run that timed out may or may not have been recorded: retry it with
-    /// the SAME --request-id.
+    /// the SAME --request-id. Only the same run: another --replica or
+    /// --accepted-mark needs a new id.
     #[arg(long)]
     pub request_id: Option<Uuid>,
 }
@@ -75,16 +86,42 @@ struct Named {
 }
 
 /// What one replica said about itself: where its durable log ends, and its history.
-type Holds = Result<(u64, Vec<ReplicaEpochStart>), String>;
+type Holds = Result<(u64, Vec<EpochStart>), String>;
+
+/// Who was granted the range last, if the lease was not released.
+#[derive(Clone, Copy, Debug)]
+struct Holder {
+    lease: AdminLeaseView,
+    /// The lease has not run out.
+    is_live: bool,
+    /// Its promotion was recorded.
+    was_promoted: bool,
+}
 
 /// What would be lost, as far as metadata and the replicas can say.
 struct Shown {
     named: Named,
     recorded: AdminReadRangeReplicaPositionsResponse,
-    /// The newest boundary that binds a promotion: its epoch and its offset.
-    published: Option<(u64, u64)>,
-    /// What each replica holds now. Empty if nobody was asked.
-    holds: Vec<(Uuid, Holds)>,
+    /// The epoch and the boundary of every promotion that binds a later one.
+    published: Vec<(u64, u64)>,
+    holder: Option<Holder>,
+    /// The attestation that the next promotion can use, or why it is not known.
+    live: Result<Option<PromotionAttestation>, String>,
+    /// What each replica holds now. `None` if nobody was asked.
+    holds: Option<Vec<(Uuid, Holds)>>,
+}
+
+/// How what one replica holds compares with what was acknowledged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Judged {
+    /// Where its log ends at least.
+    end: u64,
+    standing: Standing,
+    /// From here on its records may be others than the acknowledged ones, as far as the
+    /// epochs tell.
+    may_differ_from: Option<u64>,
+    /// It has a history, or nothing that would need one.
+    is_provable: bool,
 }
 
 /// `OFFSET@EPOCH`, as the command shows it.
@@ -127,14 +164,24 @@ fn accepted(
     }
 }
 
+/// `path` for a shell, which may have spaces in it.
+fn quoted(path: &Path) -> String {
+    let text = path.display().to_string();
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:@%,=".contains(c);
+    match !text.is_empty() && text.chars().all(is_plain) {
+        true => text,
+        false => format!("'{}'", text.replace('\'', r"'\''")),
+    }
+}
+
 /// Read what metadata recorded and, if there is a client config for them, what the
-/// replicas hold.
+/// replicas hold. The transition chain comes with it.
 async fn read(
     meta_config: &Path,
     named: Named,
     replicas: Option<&Path>,
     timeout: Duration,
-) -> Result<Shown, String> {
+) -> Result<(Shown, Vec<AdminTransitionView>), String> {
     let client = crate::meta_tools::open_client(meta_config)?;
     let client = &client;
     let recorded = client
@@ -152,20 +199,53 @@ async fn read(
         PAGE,
     )
     .await?;
-    crate::meta_tools::note_redirects(client);
-    let holds = match replicas {
-        Some(path) => holdings(path, timeout, named.range).await?,
-        None => Vec::new(),
-    };
     let Some((chain, _)) = chain.filter(|_| recorded.range_found) else {
         return Err(format!("range {} not found", named.range));
     };
-    Ok(Shown {
+    // After the chain, which then has the promotion of this lease if there was one.
+    let lease = client
+        .read_range_lease(named.topic, named.range)
+        .await
+        .map_err(|error| error.to_string())?
+        .lease;
+    let live = client
+        .read_promotion_attestation(named.topic, named.range)
+        .await
+        .map(|answer| answer.attestation)
+        .map_err(|error| error.to_string());
+    crate::meta_tools::note_redirects(client);
+    let holds = match replicas {
+        Some(path) => Some(holdings(path, timeout, named.range).await?),
+        None => None,
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let holder = lease.map(|lease| Holder {
+        lease,
+        is_live: lease.expires_at_ms.is_none_or(|expires| expires > now_ms),
+        was_promoted: chain
+            .iter()
+            .any(|view| view.epoch_to == lease.fencing_epoch && established(view).is_some()),
+    });
+    let shown = Shown {
         named,
         recorded,
-        published: published_through(&chain),
+        published: published_boundaries(&chain),
+        holder,
+        live,
         holds,
-    })
+    };
+    Ok((shown, chain))
+}
+
+/// The promotion that `view` records, if there was one.
+fn established(view: &AdminTransitionView) -> Option<&PromotionOutcome> {
+    match &view.outcome {
+        TransitionOutcome::Reported {
+            outcome: outcome @ PromotionOutcome::Established { .. },
+            ..
+        } => Some(outcome),
+        _ => None,
+    }
 }
 
 async fn holdings(
@@ -179,19 +259,65 @@ async fn holdings(
     let holds = histories.into_iter().map(|(node, _, history)| {
         let end = ends.iter().find(|(asked, _)| *asked == node);
         let end = end.map_or(Err("not asked".to_owned()), |(_, end)| end.clone());
-        (node, end.and_then(|end| Ok((end, history?))))
+        (node, end.and_then(|end| Ok((end, began(&history?)))))
     });
     Ok(holds.collect())
 }
 
-impl Shown {
-    /// The mark that an operator accepts: offset and epoch 0 if none is recorded.
-    fn mark(&self) -> ConfirmedOffset {
-        let mark = self.recorded.positions.as_ref().map(|record| record.mark);
-        mark.map_or_else(ConfirmedOffset::default, |mark| ConfirmedOffset {
-            offset: mark.offset,
-            epoch: mark.epoch,
+fn began(history: &[ReplicaEpochStart]) -> Vec<EpochStart> {
+    let entry = |it: &ReplicaEpochStart| EpochStart {
+        epoch: it.epoch,
+        start_offset: it.start_offset,
+    };
+    history.iter().map(entry).collect()
+}
+
+/// The entry of `history` that the record at `offset` belongs to.
+fn owner(history: &[EpochStart], offset: u64) -> Option<EpochStart> {
+    let mut newest_first = history.iter().rev();
+    newest_first.find(|it| it.start_offset <= offset).copied()
+}
+
+/// Where a log ends whose status says `end`. A replica leaves records out of its status
+/// that it holds in dispute with the last candidate. Its history gives them away: that
+/// candidate's epoch begins where its log really ends.
+fn end_on_disk(end: u64, history: &[EpochStart]) -> u64 {
+    history
+        .last()
+        .map_or(end, |last| last.start_offset.max(end))
+}
+
+impl Judged {
+    fn finding(&self) -> &'static str {
+        match self.standing {
+            Standing::HoldsTheMark => "holds_the_mark",
+            Standing::EndsBelow { .. } => "ends_below",
+            Standing::AnotherRecord(_) => "another_record",
+            Standing::AnotherName(_) => "another_epoch",
+        }
+    }
+
+    /// It has every record up to `needed`, as far as anything tells.
+    fn holds(&self, needed: u64) -> bool {
+        self.standing == Standing::HoldsTheMark
+            && self.may_differ_from.is_none_or(|from| from >= needed)
+    }
+
+    fn may_be_others(&self) -> String {
+        self.may_differ_from.map_or(String::new(), |from| {
+            format!(
+                ". Its records from offset {from} on may be others than the acknowledged ones, and \
+                 then those are lost as well"
+            )
         })
+    }
+}
+
+impl Shown {
+    /// The mark that an operator accepts, as metadata works it out as well: offset and
+    /// epoch 0 if no record is known to be acknowledged.
+    fn mark(&self) -> ConfirmedOffset {
+        vtop_meta::acknowledged_through(self.recorded.positions.as_ref(), &self.published)
     }
 
     /// Below the level no mark is recorded and no loss can be accepted.
@@ -199,108 +325,254 @@ impl Shown {
         self.recorded.feature_level >= vtop_meta::REPLICA_POSITIONS_FEATURE_LEVEL
     }
 
-    /// Up to where the named replica has to hold the range's records.
-    fn needed(&self) -> u64 {
-        let published = self.published.map_or(0, |(_, boundary)| boundary);
-        published.max(self.mark().offset)
+    /// Those that were asked and said what they hold.
+    fn answered(&self) -> impl Iterator<Item = (Uuid, u64, &[EpochStart])> {
+        self.holds.iter().flatten().filter_map(|(node, holds)| {
+            let (end, history) = holds.as_ref().ok()?;
+            Some((*node, end_on_disk(*end, history), history.as_slice()))
+        })
     }
 
-    /// How the named replica's log compares, if it was asked and answered: by the
-    /// rule that the replica itself goes by.
-    fn standing(&self) -> Option<(u64, Standing)> {
-        let (_, holds) = self
-            .holds
-            .iter()
-            .find(|(node, _)| *node == self.named.replica)?;
-        let (end, history) = holds.as_ref().ok()?;
-        let epoch_of = |offset: u64| {
-            let owner = history.iter().rev().find(|it| it.start_offset <= offset);
-            owner.map(|owner| owner.epoch)
-        };
+    /// How what `node` holds compares, if it was asked and answered: by the rule that
+    /// the replica itself goes by when it stands for election.
+    fn judged(&self, node: Uuid) -> Option<Judged> {
+        let (_, end, history) = self.answered().find(|(asked, ..)| *asked == node)?;
+        let epoch_of = |offset: u64| owner(history, offset).map(|owner| owner.epoch);
         let epoch_of: Option<EpochOf<'_>> = match history.is_empty() {
             true => None,
             false => Some(&epoch_of),
         };
-        let below = Standing::EndsBelow {
-            mark: self.needed(),
-        };
+        let needed = self.mark().offset;
         let standing = match &self.recorded.positions {
-            _ if *end < self.needed() => below,
-            Some(record) => record.standing_of(*end, epoch_of),
+            _ if end < needed => Standing::EndsBelow { mark: needed },
+            Some(record) => record.standing_of(end, epoch_of),
             None => Standing::HoldsTheMark,
         };
-        Some((*end, standing))
+        Some(Judged {
+            end,
+            standing,
+            may_differ_from: self.may_differ_from(node, end, history, standing),
+            is_provable: !history.is_empty() || end == 0,
+        })
+    }
+
+    /// From where on the log of `node` may have parted from the acknowledged one: the
+    /// first of
+    ///
+    /// * the record that metadata knows under another epoch, and the older ones of
+    ///   that epoch if the acknowledged one is from before it,
+    /// * the boundary of a promotion that is newer than everything in the log. The log
+    ///   goes on behind it with records that this leader may not have had,
+    /// * where another replica has records of a newer epoch.
+    ///
+    /// Not below a mark that was compared by its epoch. Nothing for a log without a
+    /// history: there its records are not known at all.
+    fn may_differ_from(
+        &self,
+        node: Uuid,
+        end: u64,
+        history: &[EpochStart],
+        standing: Standing,
+    ) -> Option<u64> {
+        let newest = owner(history, end.checked_sub(1)?)?.epoch;
+        let at_the_mark = match standing {
+            Standing::AnotherRecord(found) | Standing::AnotherName(found) => {
+                let last = found.offset.saturating_sub(1);
+                let own = owner(history, last).filter(|own| own.epoch > found.recorded);
+                Some(own.map_or(last, |own| own.start_offset))
+            }
+            Standing::HoldsTheMark | Standing::EndsBelow { .. } => None,
+        };
+        let promotions = self.published.iter();
+        let not_followed = promotions
+            .filter(|(epoch, boundary)| *epoch > newest && *boundary < end)
+            .map(|(_, boundary)| *boundary);
+        let of_another = self.answered().filter_map(|(other, other_end, theirs)| {
+            let Lineage::DivergesAt(at) = compare_lineages(history, theirs) else {
+                return None;
+            };
+            let is_newer = owner(theirs, at)?.epoch > owner(history, at)?.epoch;
+            (other != node && at < end.min(other_end) && is_newer).then_some(at)
+        });
+        let compared = self.recorded.positions.as_ref().map(|record| record.mark);
+        let compared =
+            compared.filter(|mark| standing == Standing::HoldsTheMark && mark.epoch != 0);
+        let first = not_followed.chain(of_another).chain(at_the_mark).min()?;
+        let from = first.max(compared.map_or(0, |mark| mark.offset));
+        (from < end).then_some(from)
+    }
+
+    /// Why there is no loss to accept, or none that is shown well enough.
+    fn withheld(&self) -> Option<String> {
+        let named = self.named.replica;
+        if !self.can_be_accepted() {
+            return Some(format!(
+                "no loss can be accepted below metadata feature level {}. The way out there is \
+                 `vtopctl node promote-unproven` (docs/operate/lost-replica-disk.md)",
+                vtop_meta::REPLICA_POSITIONS_FEATURE_LEVEL
+            ));
+        }
+        let leads = self.holder.filter(|it| it.is_live && it.was_promoted);
+        if let Some(Holder { lease, .. }) = leads {
+            return Some(format!(
+                "{} leads the range at epoch {}, so there is no loss to accept. A replica that \
+                 lacks records gets them from the leader, or from `vtopctl node repair`",
+                lease.holder_node_uuid, lease.fencing_epoch
+            ));
+        }
+        let needed = self.mark().offset;
+        if needed == 0 {
+            return Some(
+                "metadata knows of no acknowledged record of this range, so there is no loss to \
+                 accept. The log of a candidate says why it does not lead"
+                    .to_owned(),
+            );
+        }
+        let nodes = self.holds.iter().flatten().map(|(node, _)| *node);
+        let holders = nodes.filter_map(|node| {
+            let judged = self.judged(node).filter(|it| it.holds(needed))?;
+            let but = match judged.is_provable {
+                true => "",
+                false => " by its offset, and has no epoch history that would show more",
+            };
+            Some(format!(
+                "{node} holds the mark{but}. Start it as a candidate: with enough others it leads, \
+                 and nothing is lost"
+            ))
+        });
+        let holders: Vec<String> = holders.collect();
+        if !holders.is_empty() {
+            return Some(format!(
+                "{}. If it cannot lead because the others have new disks, or no epoch history, \
+                 `vtopctl node promote-unproven` for it is enough. No loss is offered here",
+                holders.join(". ")
+            ));
+        }
+        let asked = self.holds.as_ref()?;
+        (!asked.iter().any(|(node, _)| *node == named)).then(|| {
+            format!(
+                "--replica {named} is not one of the replicas in the --replicas file, so nobody \
+                 asked it what it holds. Name it there as well"
+            )
+        })
     }
 
     /// What the named replica lacks, in words.
     fn loss(&self) -> String {
         let replica = self.named.replica;
-        let needed = self.needed();
-        match self.standing() {
-            None => format!(
+        let needed = self.mark().offset;
+        let Some(judged) = self.judged(replica) else {
+            return format!(
                 "{replica} did not say what it holds. Every record below offset {needed} that it \
                  does not hold is lost"
-            ),
-            Some((end, Standing::EndsBelow { mark })) => format!(
-                "{replica} ends at offset {end}: {} acknowledged record(s), from offset {end} to \
-                 {}, are lost, and so are the newer ones that it does not hold",
+            );
+        };
+        let end = judged.end;
+        let epoch = |epoch: Option<u64>| epoch.map_or("unknown".to_owned(), |it| it.to_string());
+        let lacks = match judged.standing {
+            Standing::EndsBelow { mark } => format!(
+                "{replica} ends at offset {end}: at least {} acknowledged record(s), from offset \
+                 {end} to {}, are lost, and so are newer ones that it does not hold",
                 mark - end,
                 mark - 1
             ),
-            Some((_, Standing::AnotherRecord(found))) => format!(
+            Standing::AnotherRecord(found) => format!(
                 "{replica} has as many records, and another one before offset {}: of epoch {}, and \
                  not of epoch {}. Every acknowledged record that it has another one for is lost",
                 found.offset,
-                found.own.map_or("unknown".to_owned(), |own| own.to_string()),
+                epoch(found.own),
                 found.recorded
             ),
-            Some((_, Standing::AnotherName(found))) => {
-                format!(
+            Standing::AnotherName(found) => format!(
                 "{replica} may have another record before offset {}: its history says epoch {}, \
                  and epoch {} was reported. It leads without this command once every replica \
                  answers and agrees with it",
                 found.offset,
-                found.own.map_or("unknown".to_owned(), |own| own.to_string()),
+                epoch(found.own),
                 found.recorded
-            )
-            }
-            Some((end, Standing::HoldsTheMark)) => format!(
-                "{replica} ends at offset {end} and nothing says that it lacks an acknowledged \
-                 record. If it does not lead, look for another reason first: its log says which"
             ),
-        }
+            Standing::HoldsTheMark => format!("{replica} ends at offset {end}"),
+        };
+        format!("{lacks}{}", judged.may_be_others())
+    }
+
+    /// What one replica holds, in words.
+    fn holds_now(&self, node: Uuid, holds: &Holds) -> String {
+        let (end, history) = match holds {
+            Ok(holds) => holds,
+            Err(error) => return format!("{node} did not say what it holds: {error}"),
+        };
+        let last = history.last();
+        let last = last.map_or("no epoch history".to_owned(), |last| {
+            format!("newest epoch {}", last.epoch)
+        });
+        let on_disk = end_on_disk(*end, history);
+        let disputed = match on_disk > *end {
+            true => format!(
+                ". Its disk has more, up to offset {on_disk}: it keeps them apart, because the \
+                 last candidate did not have them"
+            ),
+            false => String::new(),
+        };
+        let more = self
+            .judged(node)
+            .map_or(String::new(), |it| it.may_be_others());
+        format!("{node} holds records up to offset {end} now, {last}{disputed}{more}")
+    }
+
+    fn lease_line(&self) -> String {
+        let Some(holder) = self.holder else {
+            return "nobody holds the lease".to_owned();
+        };
+        let state = match (holder.is_live, holder.was_promoted) {
+            (true, true) => "and leads",
+            (true, false) => "and was not promoted yet",
+            (false, _) => "which has run out",
+        };
+        format!(
+            "{} holds the lease of epoch {}, {state}",
+            holder.lease.holder_node_uuid, holder.lease.fencing_epoch
+        )
+    }
+
+    /// What an operator stated before, and no promotion has used yet.
+    fn live_line(&self) -> Option<String> {
+        let live = match &self.live {
+            Ok(live) => live.as_ref()?,
+            Err(error) => {
+                return Some(format!("whether a loss was accepted is not known: {error}"))
+            }
+        };
+        let what = live.accepted_mark.map_or(
+            "a plain attestation, which accepts no loss,".to_owned(),
+            |mark| format!("an accepted loss up to {}", mark_text(mark)),
+        );
+        Some(format!(
+            "{what} is recorded for {} as {} by {:?}, and no promotion has used it yet. A new one \
+             replaces it",
+            live.replica_node_uuid, live.attestation_id, live.operator
+        ))
     }
 
     /// `again`: the command that accepts what is shown here.
     fn lines(&self, again: &str) -> Vec<String> {
         let mut lines =
             crate::meta_tools::replica_positions_lines(self.named.range, &self.recorded);
-        lines.extend(self.published.map(|(epoch, boundary)| {
+        let published = vtop_meta::published_through(&self.published);
+        lines.extend(published.map(|(epoch, boundary)| {
             format!("published boundary offset {boundary} at epoch {epoch}")
         }));
-        for (node, holds) in &self.holds {
-            lines.push(match holds {
-                Ok((end, history)) => {
-                    let last = history
-                        .last()
-                        .map_or("no epoch history".to_owned(), |last| {
-                            format!("newest epoch {}", last.epoch)
-                        });
-                    format!("{node} holds records up to offset {end} now, {last}")
-                }
-                Err(error) => format!("{node} did not say what it holds: {error}"),
-            });
-        }
-        if !self.can_be_accepted() {
-            lines.push(format!(
-                "no loss can be accepted below metadata feature level {}. The way out there is \
-                 `vtopctl node promote-unproven` (docs/operate/lost-replica-disk.md)",
-                vtop_meta::REPLICA_POSITIONS_FEATURE_LEVEL
-            ));
-        } else {
-            lines.push(self.loss());
-            lines.push(format!("{FIRST} (docs/operate/lost-replica-disk.md)"));
-            lines.push(format!("To accept the loss: {again}"));
+        lines.push(self.lease_line());
+        lines.extend(self.live_line());
+        let asked = self.holds.iter().flatten();
+        lines.extend(asked.map(|(node, holds)| self.holds_now(*node, holds)));
+        match self.withheld() {
+            Some(why) => lines.push(why),
+            None => {
+                lines.push(self.loss());
+                lines.push(format!("{FIRST} (docs/operate/lost-replica-disk.md)"));
+                lines.push(format!("To accept the loss: {again}"));
+            }
         }
         lines.push("nothing was recorded".to_owned());
         lines
@@ -309,27 +581,89 @@ impl Shown {
     fn json(&self) -> serde_json::Value {
         let (topic, range) = (self.named.topic, self.named.range);
         let mut report = crate::meta_tools::replica_positions_json(topic, range, &self.recorded);
+        let published = vtop_meta::published_through(&self.published);
         report["replica_node_uuid"] = serde_json::json!(self.named.replica);
-        report["published_boundary"] = serde_json::json!(self.published.map(|(_, at)| at));
-        let holds = self.holds.iter().map(|(node, holds)| {
+        report["published_boundary"] = serde_json::json!(published.map(|(_, at)| at));
+        report["lease"] = serde_json::json!(self.holder.map(|holder| serde_json::json!({
+            "holder_node_uuid": holder.lease.holder_node_uuid,
+            "fencing_epoch": holder.lease.fencing_epoch,
+            "live": holder.is_live,
+            "promoted": holder.was_promoted,
+        })));
+        let live = self.live.as_ref().ok().and_then(Option::as_ref);
+        report["live_attestation"] = serde_json::json!(live.map(|live| serde_json::json!({
+            "attestation_id": live.attestation_id,
+            "replica_node_uuid": live.replica_node_uuid,
+            "operator": live.operator,
+            "accepted_mark": live.accepted_mark.map(mark_text),
+        })));
+        let holds = self.holds.iter().flatten().map(|(node, holds)| {
             let (end, error) = match holds {
                 Ok((end, _)) => (Some(*end), None),
                 Err(error) => (None, Some(error)),
             };
-            serde_json::json!({ "node_uuid": node, "offset": end, "error": error })
+            let judged = self.judged(*node);
+            let on_disk = judged.map(|it| it.end);
+            serde_json::json!({
+                "node_uuid": node,
+                "offset": end,
+                "offset_on_disk": on_disk,
+                "finding": judged.map(|it| it.finding()),
+                "may_differ_from": judged.and_then(|it| it.may_differ_from),
+                "error": error,
+            })
         });
         report["holds_now"] = holds.collect();
-        report["replica_finding"] = serde_json::json!(self.standing().map(|(_, it)| match it {
-            Standing::HoldsTheMark => "holds_the_mark",
-            Standing::EndsBelow { .. } => "ends_below",
-            Standing::AnotherRecord(_) => "another_record",
-            Standing::AnotherName(_) => "another_epoch",
-        }));
-        let mark = self.can_be_accepted().then(|| mark_text(self.mark()));
+        let named = self.judged(self.named.replica);
+        report["replica_finding"] = serde_json::json!(named.map(|it| it.finding()));
+        let withheld = self.withheld();
+        let mark = withheld.is_none().then(|| mark_text(self.mark()));
         report["accepted_mark_to_pass"] = serde_json::json!(mark);
+        report["withheld"] = serde_json::json!(withheld);
         report["loss_accepted"] = serde_json::json!(false);
         report
     }
+}
+
+/// What metadata has of an acceptance with the id of this run already.
+#[derive(Debug, PartialEq, Eq)]
+enum Earlier {
+    /// Nothing.
+    None,
+    /// The same one. It is sent again, and answered as the first time.
+    Live,
+    /// The same one, and the promotion at this epoch used it up.
+    UsedAt(u64),
+}
+
+/// Whether metadata has an acceptance under `id`. It answers a request id as the first
+/// time and does not look at the command again, so one that differs is refused here.
+fn earlier(
+    id: Uuid,
+    replica: Uuid,
+    mark: ConfirmedOffset,
+    live: Option<&PromotionAttestation>,
+    chain: &[AdminTransitionView],
+) -> Result<Earlier, String> {
+    let used = chain.iter().rev().find_map(|view| {
+        let used = established(view)?.attestation()?;
+        (used.attestation_id == id).then_some((used, Earlier::UsedAt(view.epoch_to)))
+    });
+    let live = live.filter(|live| live.attestation_id == id);
+    let Some((stated, found)) = live.map(|live| (live, Earlier::Live)).or(used) else {
+        return Ok(Earlier::None);
+    };
+    if stated.replica_node_uuid == replica && stated.accepted_mark == Some(mark) {
+        return Ok(found);
+    }
+    let accepted = stated.accepted_mark.map_or("no loss".to_owned(), |mark| {
+        format!("a loss up to {}", mark_text(mark))
+    });
+    Err(format!(
+        "--request-id {id} was used for replica {}, and {accepted} was accepted. Metadata would \
+         answer that one again and record nothing. Leave --request-id out to get a new id",
+        stated.replica_node_uuid
+    ))
 }
 
 /// Show the loss, or record that an operator accepts it.
@@ -346,6 +680,7 @@ pub(crate) async fn run(args: AcceptLostArgs, json: bool) -> Result<i32, String>
         operator,
         request_id,
     } = args;
+    let is_retry = request_id.is_some();
     let request_id = request_id.unwrap_or_else(Uuid::new_v4);
     let agreed = accepted(accepted_mark, i_accept_data_loss).and_then(|mark| match mark {
         Some(mark) => Ok(Some((
@@ -354,24 +689,51 @@ pub(crate) async fn run(args: AcceptLostArgs, json: bool) -> Result<i32, String>
         ))),
         None => Ok(None),
     });
-    let (mark, operator) = match agreed {
-        Ok(Some(agreed)) => agreed,
+    let named = Named {
+        topic,
+        range,
+        replica,
+    };
+    let timeout = Duration::from_secs(timeout_seconds);
+    let asked = match agreed {
+        Ok(Some((mark, operator))) => {
+            // Once more, now that it is about to be recorded. Below the level metadata
+            // refuses it, and says why.
+            match read(&meta_config, named, replicas.as_deref(), timeout).await {
+                Ok((shown, chain)) => {
+                    let live = shown.live.as_ref().ok().and_then(Option::as_ref);
+                    match earlier(request_id, replica, mark, live, &chain) {
+                        Ok(Earlier::UsedAt(epoch)) => {
+                            eprintln!(
+                                "acceptance {request_id} was recorded, and {replica} used it up \
+                                 with its promotion at epoch {epoch}. Nothing was sent"
+                            );
+                            return Ok(0);
+                        }
+                        Ok(Earlier::Live) => Ok((mark, operator)),
+                        Ok(Earlier::None) => match shown.withheld() {
+                            Some(why) if shown.can_be_accepted() => Err(why),
+                            _ => Ok((mark, operator)),
+                        },
+                        Err(differs) => Err(differs),
+                    }
+                }
+                Err(unread) => Err(unread),
+            }
+        }
         Ok(None) => {
-            let named = Named {
-                topic,
-                range,
-                replica,
-            };
-            let timeout = Duration::from_secs(timeout_seconds);
-            let shown = read(&meta_config, named, replicas.as_deref(), timeout).await?;
+            let (shown, _) = read(&meta_config, named, replicas.as_deref(), timeout).await?;
             if json {
                 let report = crate::report::pretty(&shown.json());
                 println!("{}", report.map_err(|error| error.to_string())?);
             } else {
+                let asks = replicas.as_deref().map_or(String::new(), |path| {
+                    format!(" --replicas {}", quoted(path))
+                });
                 let again = format!(
                     "vtopctl node accept-lost-records --meta-config {} --topic {topic} --range \
-                     {range} --replica {replica} --accepted-mark {} --i-accept-data-loss",
-                    meta_config.display(),
+                     {range} --replica {replica}{asks} --accepted-mark {} --i-accept-data-loss",
+                    quoted(&meta_config),
                     mark_text(shown.mark())
                 );
                 for line in shown.lines(&again) {
@@ -380,6 +742,10 @@ pub(crate) async fn run(args: AcceptLostArgs, json: bool) -> Result<i32, String>
             }
             return Ok(0);
         }
+        Err(refusal) => Err(refusal),
+    };
+    let (mark, operator) = match asked {
+        Ok(agreed) => agreed,
         Err(refusal) => {
             // A refused destructive action is on the record as well (#694).
             let mut params = Vec::new();
@@ -414,6 +780,17 @@ pub(crate) async fn run(args: AcceptLostArgs, json: bool) -> Result<i32, String>
     crate::meta_tools::propose_and_print(&meta_config, command, json)
         .await
         .map_err(|error| explain_refusal(&error))?;
+    if is_retry {
+        // Metadata answers a request id that it knows without a look at the command.
+        let (shown, chain) = read(&meta_config, named, None, timeout).await?;
+        let live = shown.live?;
+        if earlier(request_id, replica, mark, live.as_ref(), &chain)? == Earlier::None {
+            return Err(format!(
+                "metadata has no acceptance {request_id}: it answered an earlier request with that \
+                 id. Leave --request-id out to get a new one"
+            ));
+        }
+    }
     if !json {
         println!(
             "acceptance {request_id} recorded. {replica} uses it up with its next promotion, if \

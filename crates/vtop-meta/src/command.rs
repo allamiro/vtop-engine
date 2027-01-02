@@ -1035,9 +1035,10 @@ pub struct PromotionAttestation {
     /// The attesting command's `issued_at_ms`: the operator's clock, kept
     /// for the audit and read by no decision.
     pub attested_at_ms: i64,
-    /// The range's recorded mark that the operator accepted the loss of, when
-    /// this is one of [`MetadataCommand::AcceptLostRecords`]; at offset 0 none
-    /// was recorded. Records confirmed after it are not covered.
+    /// Up to where the range's records were known to be acknowledged
+    /// ([`crate::acknowledged_through`]) when the operator accepted their loss, if
+    /// this is one of [`MetadataCommand::AcceptLostRecords`]; at offset 0 no record
+    /// was. Records confirmed after it are not covered.
     pub accepted_mark: Option<ConfirmedOffset>,
 }
 
@@ -2062,10 +2063,12 @@ pub enum MetadataCommand {
     /// promotion without a quorum cannot, and one that proves its lineage has no
     /// reason to. The transition record says that the loss was accepted.
     ///
-    /// `accepted_mark` is the mark that the operator was shown, with its epoch.
-    /// It is refused when that is not the recorded one (0 and 0: none is). So a
-    /// command that is late meets no mark of other records at the same offset.
-    /// It covers no loss of records that were confirmed after it.
+    /// `accepted_mark` is what the operator was shown, with its epoch: the recorded
+    /// mark, or a boundary published since that is above it
+    /// ([`crate::acknowledged_through`]; 0 and 0 if there is neither). It is refused
+    /// when that is another one by now. So a command that is late meets no mark of
+    /// other records at the same offset. It covers no loss of records that were
+    /// confirmed after it.
     AcceptLostRecords {
         env: CommandEnvelope,
         topic_uuid: Uuid,

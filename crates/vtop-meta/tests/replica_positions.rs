@@ -766,7 +766,7 @@ fn a_loss_is_accepted_for_the_mark_that_was_shown() {
         };
         assert!(
             why.to_string()
-                .contains("recorded mark is 500 of epoch 1; read it again"),
+                .contains("acknowledged up to 500 of epoch 1; read it again"),
             "{why}"
         );
         assert_eq!(range.live_attestation(), None);
@@ -791,10 +791,49 @@ fn a_loss_is_accepted_for_the_mark_that_was_shown() {
     assert_eq!(range.live_attestation().unwrap().accepted_mark, None);
 }
 
-/// Without a recorded mark there is nothing to lose: 0 is accepted, and the form
-/// works as the plain attestation does.
+/// A boundary that a promotion published binds as the mark does, and no leader needs to
+/// have reported one. So the operator accepts the loss of what is below the higher of
+/// the two. After that the range begins again, and what was published before counts no
+/// more.
 #[test]
-fn a_loss_can_be_accepted_where_no_mark_is_recorded() {
+fn a_loss_is_accepted_up_to_a_published_boundary_above_the_mark() {
+    let refused = |range: &mut Range, other, known: &str| {
+        let MetadataResponse::Rejected(why) = range.accept_loss(C, other) else {
+            panic!("a loss up to {other:?} was accepted");
+        };
+        assert!(why.to_string().contains(known), "{why}");
+    };
+    for reported in [None, Some(at(400, 1))] {
+        let mut range = Range::new();
+        let first = range.lead(A, 0, &[B, C]);
+        if let Some(mark) = reported {
+            let answer = range.renew(A, first, 501, mark, &[(B, mark)]);
+            assert_eq!(answer, granted(first));
+        }
+        // Each publishes one below what it holds.
+        let published = range.lead(A, 501, &[B]);
+        range.lead(A, 501, &[B]);
+        let known = format!("acknowledged up to 500 of epoch {published}");
+        refused(&mut range, reported.unwrap_or(at(0, 0)), &known);
+
+        range.accept_loss(C, at(500, published));
+        let attestation = range.live_attestation();
+        let epoch = range.grant(C);
+        assert!(matches!(
+            range.establish(C, epoch, 301, &[B], attestation),
+            MetadataResponse::TransitionRecorded { .. }
+        ));
+        let known = format!("acknowledged up to 300 of epoch {epoch}");
+        refused(&mut range, at(500, published), &known);
+        range.accept_loss(C, at(300, epoch));
+    }
+}
+
+/// Where no mark is recorded and nothing was published, metadata knows of no record
+/// that could be lost. Then 0 is accepted, and the form works as the plain attestation
+/// does.
+#[test]
+fn a_loss_can_be_accepted_where_no_record_is_known() {
     let mut range = Range::new();
     assert!(matches!(
         range.accept_loss(C, at(1, 0)),

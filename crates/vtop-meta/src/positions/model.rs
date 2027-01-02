@@ -14,7 +14,9 @@
 //! leader lacks is one of the known gap: a replica's disk went back over a
 //! record that was newer than its recorded position, and the leader was gone
 //! before a renewal recorded it. Without any one of them the search finds
-//! another way to lose one, so none of them is there for nothing.
+//! another way to lose one, or an intact replica that is refused, so none of them is
+//! there for nothing. One is covered by another: see
+//! `a_position_that_is_not_under_the_mark_refuses_an_intact_replica`.
 //!
 //! Two smaller searches have an operator in them, who attests a promotion or
 //! accepts a loss, and one of them is of a range with one replica. They do what
@@ -305,6 +307,9 @@ struct Rules {
     /// the leader that stated it had inherited the record, leads only once every
     /// replica has answered, or under an attestation.
     another_name_waits: bool,
+    /// Nobody gives a record up for a candidate that what metadata has speaks against,
+    /// unless an operator's word makes it lead.
+    it_agrees_before_others_cut: bool,
     /// It waits also if it has the same bytes at the mark.
     the_same_bytes_are_no_proof: bool,
     /// A replica without a history that is promoted under a plain attestation
@@ -332,6 +337,7 @@ impl Rules {
         each_grant_counts_anew: true,
         larger_is_kept: true,
         another_name_waits: true,
+        it_agrees_before_others_cut: true,
         the_same_bytes_are_no_proof: true,
         attested_epochs_are_forgotten: true,
         a_history_keeps_the_epochs: true,
@@ -367,6 +373,8 @@ enum Wrong {
     CountedBehind,
     /// A leader lacks an acknowledged record for any other reason.
     Lacks,
+    /// An acknowledged record is on no replica any more, whoever leads.
+    OnNoDisk,
     /// A replica whose disk never went back holds less than its position. It
     /// would be refused for nothing.
     FalselyBehind,
@@ -535,7 +543,15 @@ fn elect(world: &World, candidate: u8, voters: u8, rules: Rules, bounds: Bounds)
     // The fence: a replica gives up what the candidate's history overrules, and
     // one whose own history is the newer one answers without proof.
     // Without a history on either side nothing is proven, and an attestation is
-    // what makes up for it.
+    // what makes up for it. A candidate that does not agree with what metadata has
+    // sends no history, so it changes nothing, and who differs from it is not proven.
+    let standing = recorded(&world, bounds).map(|kept| own.standing(&kept));
+    let may_cut = !rules.it_agrees_before_others_cut
+        || match standing {
+            None | Some(Standing::HoldsTheMark) => true,
+            Some(Standing::AnotherName(_)) => attested.is_some(),
+            Some(_) => accepted,
+        };
     let mut answers: Vec<(u8, u8, bool)> = Vec::new();
     for voter in &asked {
         let theirs = world.logs[usize::from(*voter)];
@@ -552,7 +568,7 @@ fn elect(world: &World, candidate: u8, voters: u8, rules: Rules, bounds: Bounds)
             None => true,
             Some(at) => {
                 let newest = theirs.held()[at..].iter().map(|record| record.filed).max();
-                let overruled = Some(own.held()[at].filed) > newest;
+                let overruled = may_cut && Some(own.held()[at].filed) > newest;
                 if overruled {
                     world.logs[usize::from(*voter)] = theirs.cut(at as u8);
                 }
@@ -562,7 +578,6 @@ fn elect(world: &World, candidate: u8, voters: u8, rules: Rules, bounds: Bounds)
         answers.push((*voter, world.logs[usize::from(*voter)].len, proven));
     }
     let kept = world.kept;
-    let standing = recorded(&world, bounds).map(|kept| own.standing(&kept));
     let may_lead = match standing.filter(|_| rules.candidate_holds_the_mark && !accepted) {
         None | Some(Standing::HoldsTheMark) => Some(true),
         Some(Standing::EndsBelow { .. }) => Some(false),
@@ -913,7 +928,15 @@ fn judge(world: &World, bounds: Bounds) -> Option<Wrong> {
             return Some(Wrong::TakenForAnother);
         }
     }
-    let leader = world.leader.filter(|leader| !leader.unseen)?;
+    let has_all = |log: &Log| log.common(&world.acknowledged) == world.acknowledged.len;
+    // The only disk of a range of one is the one that went back.
+    let known = !world.gap && !world.rewritten && bounds.replicas > 1;
+    let Some(leader) = world.leader.filter(|leader| !leader.unseen) else {
+        let held = world.logs[..usize::from(bounds.replicas)]
+            .iter()
+            .any(has_all);
+        return (known && !held).then_some(Wrong::OnNoDisk);
+    };
     // Nobody can tell the only replica of a range that it lost records before
     // its first renewal does.
     if bounds.replicas == 1 && !leader.renewed {
@@ -1274,6 +1297,10 @@ fn a_replica_that_is_behind_proves_nothing_about_what_it_wrote() {
 /// The two rules that keep a position true: what one follower has is not yet
 /// safe from being cut, and what it confirmed to an earlier grant may have been
 /// cut since.
+///
+/// The first is shown without the rule that a candidate agrees before the others cut.
+/// With it, nobody cuts what is recorded, also where it was never acknowledged. The
+/// candidate with the newer record then waits for no reason.
 #[test]
 fn a_position_that_is_not_under_the_mark_refuses_an_intact_replica() {
     let bounds = Bounds {
@@ -1284,6 +1311,7 @@ fn a_position_that_is_not_under_the_mark_refuses_an_intact_replica() {
     let start = from_a_rival_record();
     let raw = Rules {
         not_above_the_mark: false,
+        it_agrees_before_others_cut: false,
         ..Rules::ALL
     };
     let shallow = Bounds { depth: 4, ..bounds };
@@ -1517,6 +1545,61 @@ fn the_same_bytes_at_the_mark_do_not_prove_what_is_below() {
         bounds,
         Wrong::LacksTheMark,
     );
+}
+
+/// Node 2 led epoch 2 and wrote a record that nobody else has. Its disk was copied
+/// then. Node 0 led before and after, and had `acknowledged` confirmed by node 2, which
+/// gave its own record up for them. Node 1 has the first record only. Metadata does not
+/// know any of it yet.
+fn from_a_record_that_lost(acknowledged: Log, epoch: u8) -> World {
+    let mut world = World {
+        epoch,
+        grants: [0, 2, 0, 0, 0],
+        acknowledged,
+        disk: Disk::Copied(Copied {
+            node: 2,
+            log: Log::of(&[1, 2]),
+            led: None,
+        }),
+        leader: Some(Leader {
+            confirmed: [0, 0, acknowledged.len, 0, 0],
+            mark: acknowledged.len,
+            began_at: 2,
+            ..Leader::default()
+        }),
+        ..World::default()
+    };
+    world.logs[0] = acknowledged;
+    world.logs[1] = Log::of(&[1]);
+    world.logs[2] = acknowledged;
+    world
+}
+
+/// Then the old copy is put back. Its second record is of a newer epoch than the
+/// acknowledged one, so its history says that node 0 has to give that up. If node 0
+/// does, the record is on no disk any more, also when node 2 is refused. And if
+/// everybody answers then, everybody agrees, and it leads.
+#[test]
+fn a_candidate_that_lacks_a_record_makes_nobody_else_give_it_up() {
+    let rules = Rules {
+        it_agrees_before_others_cut: false,
+        ..Rules::ALL
+    };
+    let bounds = Bounds {
+        log: 3,
+        epochs: 5,
+        depth: 6,
+        ..THREE
+    };
+    let what = "it agrees before the others cut";
+    // As many records as the copy has, and one more.
+    let as_many = from_a_record_that_lost(Log::of(&[1, 1]), 4);
+    expect_without(what, as_many, rules, bounds, Wrong::LacksTheMark);
+    let more = from_a_record_that_lost(Log::of(&[1, 1, 1]), 4);
+    for start in [as_many, more] {
+        expect_without(what, start, rules, bounds, Wrong::OnNoDisk);
+        expect_only_the_gap_from_an_old_copy(what, start, Rules::ALL, bounds);
+    }
 }
 
 /// What it costs that an epoch is unknown. The offset alone is left, and an old
