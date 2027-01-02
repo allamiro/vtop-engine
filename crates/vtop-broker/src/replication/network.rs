@@ -6,6 +6,7 @@
 //! Reconnect probes follower status and retransmits from a bounded buffer when
 //! the gap is still covered; sealed-segment transfer remains deferred.
 
+use super::follower_position::Confirmed;
 use super::{FollowerLink, InProcessFollower, ReplicaQuorumResult, ReplicaSet};
 use crate::fencing_epochs::EpochStart;
 use crate::inherited::FencedHistory;
@@ -35,6 +36,7 @@ use vtop_meta::transport::{
     judge_dialect, tls_handshake_hint, warn_rate_limited, with_tls_handshake_hint, ConnectionLimit,
     DialectVerdict, MaybeTls, DEFAULT_MAX_REPLICA_CONNECTIONS,
 };
+use vtop_meta::FollowerPosition;
 use vtop_protocol::{
     read_frame, write_frame, CommittedHwmUpdate, ErrorCode, ErrorResponse, Message, ProtocolError,
     ProtocolLimits, RangeIdentity, ReplicaAppendBatchRequest, ReplicaAppendRequest,
@@ -211,6 +213,11 @@ pub trait LeaderLineage: Send + Sync {
         let _ = (holder, acknowledged, same_through);
         false
     }
+
+    /// A follower lost records that it confirmed, and gets them again only once
+    /// metadata has its position ([`super::follower_position`]). So the next lease
+    /// renewal should come soon. Must not block.
+    fn ask_for_a_renewal(&self) {}
 }
 
 /// What a leader's log holds for a follower behind it (#881). See
@@ -285,6 +292,10 @@ impl LeaderLineage for crate::LocalBroker {
             fencing_epoch,
             epoch_starts: self.epoch_starts_if_written()?,
         })
+    }
+
+    fn ask_for_a_renewal(&self) {
+        self.meta_fencing_epoch().ask_for_a_renewal();
     }
 
     fn read_catch_up(&self, from: u64, max_bytes: usize) -> CatchUpRead {
@@ -2012,6 +2023,7 @@ impl NetworkedReplicaSet {
                 node_id: config.node_id,
                 durable_offset: AtomicU64::new(0),
                 agreed_through: AtomicU64::new(0),
+                confirmed: Confirmed::default(),
                 meant_through: AtomicU64::new(0),
                 connected: AtomicBool::new(false),
                 below_catch_up_horizon: AtomicBool::new(false),
@@ -2216,8 +2228,30 @@ impl ReplicaSet for NetworkedReplicaSet {
                 durable_offset: follower.durable_offset.load(Ordering::SeqCst),
                 connected: follower.connected.load(Ordering::SeqCst),
                 below_catch_up_horizon: follower.below_catch_up_horizon.load(Ordering::SeqCst),
+                behind_confirmed: follower.confirmed.is_behind(),
             })
             .collect()
+    }
+
+    fn confirmed_under(&self, epoch: u64) -> Option<Vec<(Uuid, u64)>> {
+        let followers = self.followers.iter();
+        Some(
+            followers
+                .map(|follower| (follower.node_id, follower.confirmed.to_report(epoch)))
+                .collect(),
+        )
+    }
+
+    fn confirmed_recorded(&self, epoch: u64, positions: Option<&[FollowerPosition]>) {
+        for follower in &self.followers {
+            let offset = positions.map(|positions| {
+                positions
+                    .iter()
+                    .find(|position| position.node_uuid == follower.node_id)
+                    .map_or(0, |position| position.confirmed.offset)
+            });
+            follower.confirmed.recorded(epoch, offset);
+        }
     }
 }
 
@@ -2301,6 +2335,9 @@ struct FollowerChannel {
     /// driver; the mark this follower is sent stops here (#599, see
     /// [`mark_cap`]).
     agreed_through: AtomicU64,
+    /// The same by the grant it was confirmed under, and whether the follower
+    /// still holds it.
+    confirmed: Confirmed,
     /// How far the rounds meant for this follower reach, also the ones it
     /// refused and the ones its full queue or window dropped. See
     /// [`Shortfall`].
@@ -2381,6 +2418,13 @@ impl FollowerChannel {
             tenure_start.load(Ordering::SeqCst),
             self.agreed_through.load(Ordering::SeqCst),
         )
+    }
+
+    /// The follower holds this leader's records through `offset`, which were sent
+    /// to it under `epoch`.
+    fn agreed(&self, epoch: u64, offset: u64) {
+        self.agreed_through.fetch_max(offset, Ordering::SeqCst);
+        self.confirmed.confirm(epoch, offset);
     }
 
     fn took_an_append(&self) {
@@ -2685,6 +2729,56 @@ impl FollowerDriver {
                 .min(LONGEST)
                 .max(self.flow.reconnect_backoff),
         }
+    }
+
+    /// The follower `holds` its log up to there, and nothing was sent to it in this
+    /// session. Whether metadata has to hear first that it held more once: see
+    /// [`super::follower_position`]. This asks for the renewal that says it.
+    fn waits_for_its_position(&self, fence: SessionFence, holds: u64) -> bool {
+        let epoch = match fence {
+            SessionFence::Reconciled { epoch, .. } => Some(epoch),
+            SessionFence::NotRequired => None,
+        };
+        let Some(went_back) = self
+            .channel
+            .confirmed
+            .holds(epoch, holds, self.newest_mark())
+        else {
+            return false;
+        };
+        if went_back.is_new {
+            vtop_log::stderr_line!(
+                "warning: replica {} at {}: it confirmed this leader's records up to offset {} and \
+                 now holds them up to offset {holds} only. Its disk went back to an older copy or \
+                 was replaced. This leader sends it the lost records again, and until then it \
+                 counts for no majority. If nobody replaced or restored that disk, find out what \
+                 happened to it: docs/operate/lost-replica-disk.md. \
+                 vtop_broker_follower_behind_confirmed is 1 for it meanwhile",
+                self.channel.node_id,
+                self.config.addr,
+                went_back.confirmed
+            );
+        }
+        if went_back.waits {
+            let leader = self.lineage.leader.get().and_then(std::sync::Weak::upgrade);
+            if let Some(leader) = leader {
+                leader.ask_for_a_renewal();
+            }
+        }
+        went_back.waits
+    }
+
+    /// The newest mark this leader published, 0 if none.
+    fn newest_mark(&self) -> u64 {
+        let of_a_round = self.hwm_rx.rx.borrow();
+        let of_a_round = of_a_round.as_ref().map(|it| it.committed_high_watermark);
+        let idle = self
+            .channel
+            .idle_mark
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let idle = idle.as_ref().map(|it| it.update.committed_high_watermark);
+        of_a_round.max(idle).unwrap_or(0)
     }
 
     /// Look the name up if it is due, then dial whatever address we hold.
@@ -3133,6 +3227,9 @@ impl FollowerDriver {
             }
             match reply.message {
                 Message::ReplicaStatusResponse(mut status) => {
+                    if self.waits_for_its_position(session_fence, status.next_offset) {
+                        return SessionOutcome::NotNow;
+                    }
                     // An older replica repeats the stream id, and cannot compare.
                     compare &= reply.stream_id != vtop_protocol::REPLICA_COMPARE_STREAM;
                     // Where the acknowledged records end, as far as it says.
@@ -3861,6 +3958,7 @@ impl FollowerDriver {
             }
             let charged = self.charge_what_fits(&mut appends);
             let end = appends_end(from, &appends);
+            let epoch = appends.first().map_or(0, |append| append.fencing_epoch);
             // Judged before the frame goes: whether the follower's log below
             // `from` is already agreed with this leader's (#599).
             let agreed_below = self.agreed_below(from);
@@ -3884,7 +3982,7 @@ impl FollowerDriver {
             // quorum acknowledged, which a round queued behind this catch-up
             // has yet to replace.
             if agreed_below {
-                self.channel.agreed_through.fetch_max(end, Ordering::SeqCst);
+                self.channel.agreed(epoch, end);
             }
             from = durable;
         }
@@ -3969,6 +4067,7 @@ impl FollowerDriver {
             let mut appends = appends_below(appends, comparison.to);
             let charged = self.charge_what_fits(&mut appends);
             let end = appends_end(from, &appends);
+            let epoch = appends.first().map_or(0, |append| append.fencing_epoch);
             let agreed_below = self.agreed_below(from);
             let outcome = self
                 .send_from_log(
@@ -3992,9 +4091,7 @@ impl FollowerDriver {
                 .durable_offset
                 .fetch_max(same, Ordering::SeqCst);
             if agreed_below {
-                self.channel
-                    .agreed_through
-                    .fetch_max(same, Ordering::SeqCst);
+                self.channel.agreed(epoch, same);
             }
         }
         Ok(began)
@@ -4702,9 +4799,8 @@ fn handle_response(
             // reach that far (#599). Here, not in the round's waiter, which
             // a quorum met elsewhere cancels and a retransmission never had.
             if local_committed_offset >= entry.leader_committed_offset {
-                channel
-                    .agreed_through
-                    .fetch_max(entry.leader_committed_offset, Ordering::SeqCst);
+                let epoch = entry.requests.first().map_or(0, |sent| sent.fencing_epoch);
+                channel.agreed(epoch, entry.leader_committed_offset);
             }
             let _ = entry.response_tx.send(FollowerReplicateResult::Acked {
                 local_committed_offset,
@@ -6389,6 +6485,7 @@ mod tests {
             node_id: Uuid::from_u128(0xA2),
             durable_offset: AtomicU64::new(0),
             agreed_through: AtomicU64::new(0),
+            confirmed: Confirmed::default(),
             meant_through: AtomicU64::new(0),
             connected: AtomicBool::new(false),
             below_catch_up_horizon: AtomicBool::new(false),

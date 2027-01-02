@@ -386,6 +386,65 @@ fn spawn_follower_server(
     })
 }
 
+/// A follower whose disk can be put in place of another one.
+struct Replaceable(std::sync::Mutex<Arc<InProcessFollower>>);
+
+impl Replaceable {
+    fn now(&self) -> Arc<InProcessFollower> {
+        Arc::clone(&self.0.lock().unwrap())
+    }
+}
+
+impl ReplicaPeerHandler for Replaceable {
+    fn node_id(&self) -> Uuid {
+        self.now().node_id()
+    }
+
+    fn apply_append(
+        &self,
+        peer: Option<Uuid>,
+        request: &ReplicaAppendRequest,
+    ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
+        self.now().apply_append_sent_by(peer, request)
+    }
+
+    fn apply_append_batch(
+        &self,
+        peer: Option<Uuid>,
+        requests: &[ReplicaAppendRequest],
+    ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
+        self.now().apply_append_batch_sent_by(peer, requests)
+    }
+
+    fn observe_hwm(
+        &self,
+        peer: Option<Uuid>,
+        update: &CommittedHwmUpdate,
+    ) -> Result<(), (ErrorCode, String)> {
+        self.now().observe_hwm_sent_by(peer, update)
+    }
+
+    fn status(&self, range: &RangeIdentity) -> Result<ReplicaStatusResponse, (ErrorCode, String)> {
+        self.now().status(range)
+    }
+
+    fn fence(
+        &self,
+        peer: Option<Uuid>,
+        range: &RangeIdentity,
+        fencing_epoch: u64,
+        leader_epoch_starts: &[EpochStart],
+    ) -> Result<vtop_protocol::ReplicaFenceResponse, (ErrorCode, String)> {
+        ReplicaPeerHandler::fence(
+            self.now().as_ref(),
+            peer,
+            range,
+            fencing_epoch,
+            leader_epoch_starts,
+        )
+    }
+}
+
 /// How the leader is told where its followers are.
 ///
 /// The difference is the whole of #367. `Resolved` hands it the address the
@@ -2639,6 +2698,127 @@ fn a_follower_missing_records_its_new_leader_received_as_a_follower_catches_up_f
         new_set.follower_below_catch_up_horizon(FOLLOWER_1),
         Some(false)
     );
+}
+
+/// A follower comes back with an empty disk. What it confirmed was not with
+/// metadata yet, so it gets nothing until it is: with its records back in part, it
+/// would look like one that never had more. Where metadata takes no positions, it
+/// gets them at once.
+#[test]
+fn a_follower_whose_disk_went_back_is_filled_once_metadata_has_its_position() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let range = range_identity();
+    let lease = MetaFencingEpoch::new(FENCING_EPOCH);
+    let leader_cert = cert_for_cn(&LEADER.to_string());
+    let follower_cert = cert_for_cn(&FOLLOWER_1.to_string());
+    let on_a_new_disk = |dir: &TempDir| {
+        let follower = InProcessFollower::new(
+            FOLLOWER_1,
+            open_segment_v2(dir, 0xE1, &range),
+            ProducerEpochJournal::open(dir.path().join("epochs")).unwrap(),
+            range.clone(),
+            FENCING_EPOCH,
+            MetaFencingEpoch::new(FENCING_EPOCH),
+            ClusterCommittedOffset::new(0),
+        );
+        Arc::new(follower.unwrap())
+    };
+    let disks: Vec<TempDir> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let follower = Arc::new(Replaceable(std::sync::Mutex::new(on_a_new_disk(&disks[1]))));
+    let (addr, _serves) = spawn_follower_server(
+        &runtime,
+        material(&follower_cert, &[&leader_cert]),
+        FOLLOWER_1,
+        Arc::clone(&follower) as Arc<dyn ReplicaPeerHandler>,
+    );
+    let replica_set = Arc::new(
+        NetworkedReplicaSet::start_on_handle_with_memory(
+            runtime.handle().clone(),
+            vec![NetworkFollowerConfig {
+                node_id: FOLLOWER_1,
+                addr,
+                host: None,
+                server_name: "localhost".to_owned(),
+            }],
+            material(&leader_cert, &[&follower_cert]),
+            FlowControlConfig {
+                reconnect_backoff: Duration::from_millis(20),
+                ..FlowControlConfig::default()
+            },
+            None,
+        )
+        .unwrap(),
+    );
+    let leader = Arc::new(
+        LocalBroker::with_replication(
+            open_segment_v2(&disks[0], 0xD1, &range),
+            ProducerEpochJournal::open(disks[0].path().join("epochs")).unwrap(),
+            range.clone(),
+            FENCING_EPOCH,
+            lease.clone(),
+            LEADER,
+            Some(ClusterCommittedOffset::new(0)),
+            Some(Arc::clone(&replica_set) as Arc<dyn ReplicaSet>),
+        )
+        .unwrap(),
+    );
+    assert!(
+        replica_set.reconcile_followers_against(
+            Arc::downgrade(&leader) as std::sync::Weak<dyn LeaderLineage>
+        )
+    );
+    let soon = Duration::from_secs(10);
+    let link = || replica_set.follower_links()[0];
+    assert!(await_within(soon, || link().connected));
+
+    for sequence in 0..3 {
+        produce_ok(&leader, range.clone(), sequence);
+    }
+    let report = || leader.confirmed_positions(FENCING_EPOCH).unwrap();
+    let offsets = |report: &vtop_broker::confirmed_positions::PositionsReport| {
+        let followers = report.followers.iter();
+        let followers: Vec<(Uuid, u64)> = followers
+            .map(|follower| (follower.node_uuid, follower.confirmed.offset))
+            .collect();
+        (report.log_end, report.mark.offset, followers)
+    };
+    let first = report();
+    assert_eq!(offsets(&first), (3, 3, vec![(FOLLOWER_1, 3)]));
+    leader.confirmed_positions_recorded(FENCING_EPOCH, Some(&first));
+    for sequence in 3..5 {
+        produce_ok(&leader, range.clone(), sequence);
+    }
+    assert!(!link().behind_confirmed);
+
+    *follower.0.lock().unwrap() = on_a_new_disk(&disks[2]);
+    assert!(replica_set.force_reconnect(FOLLOWER_1));
+    assert!(await_within(soon, || link().behind_confirmed));
+    // The leader asks for the renewal that brings the position to metadata.
+    let asked = async { tokio::time::timeout(soon, lease.renewal_asked_for()).await };
+    assert!(runtime.block_on(asked).is_ok());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(follower.now().next_offset(), 0);
+    assert!(!link().connected);
+
+    let second = report();
+    assert_eq!(offsets(&second), (5, 5, vec![(FOLLOWER_1, 5)]));
+    leader.confirmed_positions_recorded(FENCING_EPOCH, Some(&second));
+    assert!(await_within(soon, || {
+        follower.now().local_committed_offset() == 5 && !link().behind_confirmed
+    }));
+
+    // Metadata takes none any more, and has none of the newest record.
+    produce_ok(&leader, range.clone(), 5);
+    leader.confirmed_positions_recorded(FENCING_EPOCH, None);
+    *follower.0.lock().unwrap() = on_a_new_disk(&disks[3]);
+    assert!(replica_set.force_reconnect(FOLLOWER_1));
+    assert!(await_within(soon, || {
+        follower.now().local_committed_offset() == 6 && !link().behind_confirmed
+    }));
 }
 
 /// #881, the other half: a follower durable only BELOW its leader's log

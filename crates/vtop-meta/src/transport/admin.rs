@@ -873,6 +873,31 @@ pub fn refuses_holder_release(error: &TransportError) -> bool {
     message.starts_with(gate_prefix) || message.contains(&undecodable)
 }
 
+/// Whether metadata refused a renewal because it cannot record the replicas'
+/// positions in it yet, so the renewal without them is the one to send. As
+/// [`refuses_holder_release`], for
+/// [`crate::command::REPLICA_POSITIONS_FEATURE_LEVEL`] and command kind 42.
+pub fn refuses_replica_positions(error: &TransportError) -> bool {
+    let TransportError::Protocol(message) = error else {
+        return false;
+    };
+    let gate = crate::raft::ConsensusError::FeatureNotEnabled {
+        needed: crate::command::REPLICA_POSITIONS_FEATURE_LEVEL,
+        enabled: 0,
+    }
+    .to_string();
+    let gate_prefix = gate
+        .split(" and the cluster runs at")
+        .next()
+        .unwrap_or(&gate);
+    let undecodable = crate::wire::CodecError::UnknownTag {
+        what: "command kind",
+        tag: 42,
+    }
+    .to_string();
+    message.starts_with(gate_prefix) || message.contains(&undecodable)
+}
+
 /// Whether metadata refused a promotion report BECAUSE it carries a payload
 /// of the override's level (#636): the lineage-unproven refusal reason, or
 /// an attestation. Recognized as [`refuses_lineage_verdicts`] recognizes its
@@ -6314,6 +6339,30 @@ mod tests {
             TransportError::Closed,
         ] {
             assert!(!refuses_holder_release(&other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_of_positions_is_recognized_and_nothing_else_is() {
+        let gate = |needed, enabled| {
+            let error = crate::raft::ConsensusError::FeatureNotEnabled { needed, enabled };
+            TransportError::Protocol(error.to_string())
+        };
+        let level = crate::command::REPLICA_POSITIONS_FEATURE_LEVEL;
+        assert!(refuses_replica_positions(&gate(level, level - 1)));
+        assert!(refuses_replica_positions(&TransportError::Protocol(
+            "unknown command kind tag 42".to_owned()
+        )));
+        for other in [
+            gate(crate::command::HOLDER_RELEASE_FEATURE_LEVEL, 8),
+            TransportError::Protocol("unknown command kind tag 41".to_owned()),
+            TransportError::Protocol(
+                "unauthorized: node aaaaaaaa may not act for bbbbbbbb".to_owned(),
+            ),
+            TransportError::TooLate("it waited for a voter".to_owned()),
+            TransportError::Closed,
+        ] {
+            assert!(!refuses_replica_positions(&other), "{other}");
         }
     }
 

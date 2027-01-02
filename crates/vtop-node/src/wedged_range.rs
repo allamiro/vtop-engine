@@ -227,6 +227,19 @@ impl Metadata {
         }
     }
 
+    /// The lease is given up, whoever holds it. Nothing if nobody does.
+    pub(crate) fn release(&self) {
+        self.apply(&MetadataCommand::ReleaseRangeLease {
+            env: CommandEnvelope {
+                request_id: Uuid::new_v4(),
+                issued_at_ms: wall_ms(),
+            },
+            topic_uuid: TOPIC,
+            range_uuid: RANGE,
+            expected_fencing_epoch: self.range().fencing_epoch,
+        });
+    }
+
     pub(crate) fn cut_off(&self, cut_off: bool) {
         self.cut_off.store(cut_off, Ordering::SeqCst);
     }
@@ -245,7 +258,7 @@ impl Metadata {
         (index, applied.state.apply(index, command))
     }
 
-    fn read<T>(&self, read: impl FnOnce(&MetaStateMachine, u64) -> T) -> T {
+    pub(crate) fn read<T>(&self, read: impl FnOnce(&MetaStateMachine, u64) -> T) -> T {
         let applied = self.applied.lock().unwrap();
         read(&applied.state, applied.index)
     }

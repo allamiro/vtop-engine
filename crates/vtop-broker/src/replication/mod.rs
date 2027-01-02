@@ -25,6 +25,7 @@
 mod durable_floor;
 pub mod fault;
 mod fixed_epoch;
+mod follower_position;
 pub mod network;
 pub(crate) use network::REPLICA_LIMITS;
 pub mod transfer;
@@ -44,6 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use uuid::Uuid;
 use vtop_log::{Durability, FetchBatch, LogError, LogRecord, SegmentSet};
+use vtop_meta::FollowerPosition;
 use vtop_protocol::{
     CommittedHwmUpdate, ErrorCode, ProduceRecord, RangeIdentity, ReplicaAppendRequest,
     ReplicaAppendResponse,
@@ -213,6 +215,16 @@ pub trait ReplicaSet: Send + Sync {
     fn follower_links(&self) -> Vec<FollowerLink> {
         Vec::new()
     }
+
+    /// Every follower, with the offset up to which it confirmed this leader's
+    /// records under the grant `epoch`, for a report to metadata. `None` for a set
+    /// that does not keep them. Never waits for an append.
+    fn confirmed_under(&self, _epoch: u64) -> Option<Vec<(Uuid, u64)>> {
+        None
+    }
+
+    /// Metadata took `positions`, or takes none at all.
+    fn confirmed_recorded(&self, _epoch: u64, _positions: Option<&[FollowerPosition]>) {}
 }
 
 /// One follower's replication stream as its leader sees it: independent
@@ -226,6 +238,8 @@ pub struct FollowerLink {
     pub connected: bool,
     /// Durable only below the leader's log start (#881).
     pub below_catch_up_horizon: bool,
+    /// It holds less than it confirmed to this leader: its disk went back.
+    pub behind_confirmed: bool,
 }
 
 struct FollowerState {

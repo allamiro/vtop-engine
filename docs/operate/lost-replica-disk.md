@@ -56,6 +56,23 @@ offset 5, its vote misleads in the same way. From v0.13.4 it does not count unti
 holds again what metadata knows it held, which can be less than it did hold
 ([details](#a-replica-that-comes-back-with-older-records-from-v0134)).
 
+### A follower that lost records while the leader runs (from v0.14.0)
+
+The leader remembers what each follower confirmed since it got the lease. A
+follower that comes back with less has lost records, and the leader says so once:
+`it confirmed this leader's records up to offset 100 and now holds them up to
+offset 50 only`. `vtop_broker_follower_behind_confirmed` is 1 for it until the leader
+has sent it all of them again. Nobody has to do anything for that. If nobody
+replaced or restored that disk, find out what did.
+
+While it is 1, keep the leader and the other replicas running: this is the time in
+which the steps on this page matter. After a restart or a new election the leader
+does not remember, and the metric is 0 although the replica may still be filling.
+
+At metadata feature level 12 the leader writes the position down in metadata before
+it sends the records ([Level 12](../reference/compatibility.md#level-12-replica-positions)).
+No election reads it yet.
+
 ### The leader itself lost records
 
 The leader can be the replica that lacks acknowledged records: its own disk went

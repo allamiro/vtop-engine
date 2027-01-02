@@ -1906,9 +1906,8 @@ Short procedures now; expand into a full ops runbook before go-live.
   replica-positions --config meta-admin.yaml --topic-uuid T --range-uuid R`
   shows up to where each replica of the range once confirmed records, and up to
   where a majority did. It needs feature level 12 to have anything to show, and
-  no release reports these positions yet, so today it says that there are none.
-  No election uses them either: they protect nothing so far, and are no reason
-  to raise the level
+  a leader of v0.14.0 or later with at least one follower. No election uses
+  these positions yet, and they are no reason to raise the level
   ([Level 12](reference/compatibility.md#level-12-replica-positions)).
 - **Restore from DB backup:** restore Postgres PITR → verify object store →
   start the engine (recovery scan re-reconciles) → run the divergence checker.

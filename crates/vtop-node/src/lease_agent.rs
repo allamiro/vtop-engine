@@ -50,6 +50,7 @@ use crate::rivals::{rivals, CountedSet, GrantHistory};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
+use vtop_broker::confirmed_positions::PositionsReport;
 use vtop_broker::inherited::{FencedHistory, Rival};
 use vtop_broker::lease_term::{LeaseExpiry, LeaseTerm, Moment};
 use vtop_broker::missing_records::MissingRecords;
@@ -63,8 +64,10 @@ use vtop_meta::transport::{
 use vtop_meta::{AdminClient, MetadataCommand, MetadataResponse, TransportResult};
 
 mod led_grant;
+mod positions;
 mod used_epochs;
 pub use led_grant::{boot_id, LedGrant};
+use positions::{Renewal, Reports};
 #[cfg(test)]
 pub(crate) use used_epochs::used_epoch;
 use used_epochs::OwnLease;
@@ -311,6 +314,12 @@ pub trait QuorumProbe: Send + Sync {
     fn waits_for_missing_records(&self) -> Option<(MissingRecords, Duration)> {
         None
     }
+    /// See [`CandidateLocalView::positions_to_report`].
+    fn positions_to_report(&self, _fencing_epoch: u64) -> Option<PositionsReport> {
+        None
+    }
+    /// See [`CandidateLocalView::positions_reported`].
+    fn positions_reported(&self, _fencing_epoch: u64, _report: Option<&PositionsReport>) {}
     /// What this node and the other members say about the epochs they know,
     /// without fencing anyone: this node first, the others as they answer. It
     /// ends when `enough` says so of the answers so far, or when `budget` has
@@ -490,6 +499,16 @@ pub trait CandidateLocalView: Send + Sync {
     fn fence_for_probe(&self, _fencing_epoch: u64) -> Result<u64, String> {
         Ok(self.local_committed_offset())
     }
+    /// What a leader says of its replicas with its renewal
+    /// ([`LocalBroker::confirmed_positions`]). `None` for a view that leads
+    /// nobody. A view that passes calls on to a leader has to pass on this one and
+    /// the next.
+    fn positions_to_report(&self, _fencing_epoch: u64) -> Option<PositionsReport> {
+        None
+    }
+    /// Metadata took `report`, or takes none
+    /// ([`LocalBroker::confirmed_positions_recorded`]).
+    fn positions_reported(&self, _fencing_epoch: u64, _report: Option<&PositionsReport>) {}
     /// Make this replica's log the range's history after an attested
     /// promotion was recorded (#636). The default writes nothing and says so.
     fn adopt_attested_history(&self, _fencing_epoch: u64) -> Result<bool, String> {
@@ -531,6 +550,14 @@ impl CandidateLocalView for LocalBroker {
         self.sealed_segment_handles()
             .last()
             .map(|handle| handle.next_offset)
+    }
+
+    fn positions_to_report(&self, fencing_epoch: u64) -> Option<PositionsReport> {
+        self.confirmed_positions(fencing_epoch)
+    }
+
+    fn positions_reported(&self, fencing_epoch: u64, report: Option<&PositionsReport>) {
+        self.confirmed_positions_recorded(fencing_epoch, report);
     }
 
     fn adopt_attested_history(&self, fencing_epoch: u64) -> Result<bool, String> {
@@ -634,6 +661,14 @@ impl CandidateLocalView for BesideTheRuntime {
 
     fn waits_for_missing_records(&self) -> Option<(MissingRecords, Duration)> {
         beside_the_runtime(|| self.0.waits_for_missing_records())
+    }
+
+    fn positions_to_report(&self, fencing_epoch: u64) -> Option<PositionsReport> {
+        beside_the_runtime(|| self.0.positions_to_report(fencing_epoch))
+    }
+
+    fn positions_reported(&self, fencing_epoch: u64, report: Option<&PositionsReport>) {
+        beside_the_runtime(|| self.0.positions_reported(fencing_epoch, report));
     }
 
     fn fence_for_probe(&self, fencing_epoch: u64) -> Result<u64, String> {
@@ -748,6 +783,14 @@ impl QuorumProbe for ReplicaPlaneProbe {
 
     fn adopt_attested_history(&self, fencing_epoch: u64) -> Result<bool, String> {
         self.view.adopt_attested_history(fencing_epoch)
+    }
+
+    fn positions_to_report(&self, fencing_epoch: u64) -> Option<PositionsReport> {
+        self.view.positions_to_report(fencing_epoch)
+    }
+
+    fn positions_reported(&self, fencing_epoch: u64, report: Option<&PositionsReport>) {
+        self.view.positions_reported(fencing_epoch, report);
     }
 
     fn candidate_history_is_provable(&self) -> bool {
@@ -4678,6 +4721,10 @@ pub struct LeaseAgent {
     held_until: Option<HeldUntil>,
     /// The lease requests of this process that a read can still answer.
     unanswered: std::sync::Mutex<UnansweredRequests>,
+    reports: Reports,
+    /// Where this node's replica asks for an early renewal: see
+    /// [`LeaseAgent::with_early_renewals`].
+    asks_for_renewals: Option<vtop_broker::MetaFencingEpoch>,
     /// Where each read's holder is published for the Kafka gateway (#751).
     /// `None` on a node without one.
     holder: Option<tokio::sync::watch::Sender<Option<ObservedHolder>>>,
@@ -4896,6 +4943,8 @@ impl LeaseAgent {
             unknown_leader: Default::default(),
             held_until: None,
             unanswered: Default::default(),
+            reports: Reports::default(),
+            asks_for_renewals: None,
             campaign_hold_off_rounds: 0,
             campaign_backoff: CampaignBackoff::default(),
             used_epochs: Default::default(),
@@ -4956,6 +5005,14 @@ impl LeaseAgent {
     /// leader ([`vtop_broker::MetaFencingEpoch::an_operator_chose`]).
     pub fn with_lease_view(mut self, view: vtop_broker::MetaFencingEpoch) -> Self {
         self.promoter.lease_view = Some(view);
+        self
+    }
+
+    /// The view on which a leader asks for its next renewal soon
+    /// ([`vtop_broker::MetaFencingEpoch::ask_for_a_renewal`]). Without it, a
+    /// follower that lost records waits for the next ordinary one.
+    pub fn with_early_renewals(mut self, view: vtop_broker::MetaFencingEpoch) -> Self {
+        self.asks_for_renewals = Some(view);
         self
     }
 
@@ -5461,49 +5518,16 @@ impl LeaseAgent {
         }
     }
 
-    /// Propose a lease request, made by `request` with its own time and id.
-    ///
-    /// The leader refuses a request that is too old, and waiting for a voter
-    /// that hangs makes it so; then a new one is made at once, within the same
-    /// budget (#727). The first may still be applied later, and changes
-    /// nothing then: a renewal never moves a deadline back or an epoch
-    /// forward, and of two grants for one range generation metadata takes one.
-    /// If that is the first, this returns the refusal of the second, and the
-    /// next round reads this node as the holder, which answers the first
-    /// ([`UnansweredRequests`]).
-    ///
-    /// The answer comes with the moment its request was made. A lease counts
-    /// from there, however late the answer is read.
+    /// [`Self::ask_for_the_lease`], for a request whose every error is the same.
     async fn propose_lease(
         &self,
         what: &str,
         renews: Option<u64>,
         request: impl Fn(CommandEnvelope) -> MetadataCommand,
     ) -> Result<(vtop_meta::AdminProposeResponse, Moment), String> {
-        let lease_ms = lease_ms(self.config.lease_duration);
-        let make = || {
-            let made = moment();
-            let request_sent = LeaseRequest { renews, made };
-            self.unanswered().sends(request_sent, lease_ms);
-            let env = CommandEnvelope {
-                request_id: Uuid::new_v4(),
-                issued_at_ms: made.wall_ms,
-            };
-            (request(env), made)
-        };
-        self.bounded(what, async {
-            for _ in 0..LEASE_REQUESTS_MADE_AGAIN {
-                let (command, made) = make();
-                match self.admin.propose(command).await {
-                    Err(vtop_meta::transport::TransportError::TooLate(_)) => {}
-                    answer => return answer.map(|answer| (answer, made)),
-                }
-            }
-            let (command, made) = make();
-            let answer = self.admin.propose(command).await;
-            answer.map(|answer| (answer, made))
-        })
-        .await
+        self.ask_for_the_lease(what, renews, request)
+            .await?
+            .map_err(|error| format!("{what}: {error}"))
     }
 
     /// Wait `delay` for the next round. A node that follows, or knows no leader,
@@ -5517,6 +5541,19 @@ impl LeaseAgent {
     async fn wait_for_next_round(&mut self, delay: Duration) {
         let due = tokio::time::Instant::now() + delay;
         let holds = matches!(self.state, LeaseState::Held { .. });
+        if let Some(view) = self.asks_for_renewals.as_ref().filter(|_| holds) {
+            // Never sooner than a round that failed would come, however often a
+            // follower asks.
+            let soonest = tokio::time::Instant::now() + self.config.poll_interval;
+            tokio::select! {
+                () = async {
+                    view.renewal_asked_for().await;
+                    tokio::time::sleep_until(soonest).await;
+                } => {}
+                () = tokio::time::sleep_until(due) => {}
+            }
+            return;
+        }
         while !holds && self.failed_reads > 0 {
             let poll = self.config.poll_interval;
             let look =
@@ -5679,15 +5716,20 @@ impl LeaseAgent {
                         return Ok(self.config.poll_interval);
                     }
                 }
-                match self.renew(fencing_epoch).await? {
-                    Some(renewed_until) => {
+                match self.renew_and_report(fencing_epoch).await? {
+                    Renewal::Until(renewed_until) => {
                         // Not the later of old and new: after the wall clock
                         // was set back, the old one is later and wrong.
                         self.held_until = Some(HeldUntil::Granted(renewed_until));
                         self.write_down_the_grant(fencing_epoch);
                         Ok(self.config.renew_interval)
                     }
-                    None => {
+                    Renewal::RecordsMissing { held, confirmed } => {
+                        self.stand_down_for_missing_records(fencing_epoch, held, confirmed)
+                            .await;
+                        Ok(self.config.poll_interval)
+                    }
+                    Renewal::Refused => {
                         // Refused: metadata has moved on. Publish the loss
                         // BEFORE trying to win it back, so there is no window
                         // in which the broker serves under an epoch metadata
@@ -5854,7 +5896,7 @@ impl LeaseAgent {
             Promoted::Yes => {
                 self.clear_quorum_miss_hold();
                 self.settle_own_epoch(fencing_epoch);
-                Ok(self.config.renew_interval)
+                Ok(self.first_renewal_after())
             }
             // A FRESH EPOCH CAN MISS ON ITS FIRST PROBE, and falling through
             // here let the next poll arrive after the grant expired — minting
@@ -13609,6 +13651,7 @@ mod tests {
 
     mod behind;
     mod leader_waits;
+    mod positions;
     mod round_epoch;
 
     /// An operator's grant is held against the replicas' answers once, and not

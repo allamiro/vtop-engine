@@ -12,7 +12,7 @@
 //! report changes; `positions/model.rs` searches the orders of events that it
 //! has to survive.
 //!
-//! No release sends a report yet, and no election reads the record.
+//! No election reads the record yet.
 
 use crate::command::{MetadataError, MAX_TRANSITION_QUORUM};
 use crate::wire::{put_i64, put_u16, put_u64, put_uuid, CodecError, Reader};

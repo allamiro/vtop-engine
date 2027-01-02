@@ -36,9 +36,10 @@ pub mod wire;
 pub use admin::{
     predates_audit_tail_read, predates_backup_request, predates_cluster_change_request,
     predates_cluster_versions_read, predates_replica_positions_read, refuses_holder_release,
-    refuses_lineage_verdicts, refuses_promote_unproven, refuses_version_report, resolve_endpoint,
-    stub_status, AdminCandidate, AdminClient, AdminHandler, AdminServer, ClusterChangeDone,
-    ClusterChangeFailed, ClusterChangeSent, ProposalCaller,
+    refuses_lineage_verdicts, refuses_promote_unproven, refuses_replica_positions,
+    refuses_version_report, resolve_endpoint, stub_status, AdminCandidate, AdminClient,
+    AdminHandler, AdminServer, ClusterChangeDone, ClusterChangeFailed, ClusterChangeSent,
+    ProposalCaller,
 };
 pub use authz::{AdminAuthorizer, AdminIdentity, CommandClass, Refusal};
 pub use limit::{

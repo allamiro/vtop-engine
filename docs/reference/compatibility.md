@@ -385,7 +385,7 @@ What an older binary does with newer data, by case:
 | A ledger row of a file or spool with `resume` | Ignores the key. If the row is the newest of its file, it resumes from the row's own end and archives again what was committed above it. | Supported: duplicates after a downgrade, no loss. | No |
 | A ledger row in a state, or of a source type, N-1 does not know | Fails closed. | One-way: needs a marker or version bump, so the refusal comes at startup and not mid-run. | No |
 | A `0.4` manifest (the default writer from v0.12.0) | v0.8.0 and later verify it; v0.7.0 and earlier report it as tampered. | The documented cutoff. Archives are never rewritten; set `write_version: "0.3"` to stop writing more. | Yes: v0.7.0, and v0.8.0 and later (the `manifest` cell of the Compat workflow) |
-| A metadata log entry or snapshot record from a raised feature level | The voter refuses to start, saying *newer format*, and changes nothing. That holds for a new command kind, log entry kind, value tag or key category, and for the enum values inside records ([#763](https://github.com/allamiro/vtop-engine/pull/763)). A raise whose level a release does not support is not such a record: the command is one it decodes. Releases before v0.11.0 apply it as a rejection; v0.11.0 and later refuse it (next row). | One-way at the raise, which is operator-gated and permanent. The notes say which level first puts a new kind in the log. | Partly. Level 8 adds no kind: v0.10.1 reads it, and v0.8.0 and v0.9.0 (level 7) open the directory and take writes: they report level 3 while the raise is still in the log (they apply it as a rejection) and level 8 once it is inside a snapshot (they install the snapshot as it is), so the downgrade is silent, not refused. Level 9 is the first raise that adds one: from it, a cluster command is committed with its actor (command kind 40, [#706](https://github.com/allamiro/vtop-engine/issues/706)), which no release before v0.11.0 decodes. Level 10 adds a membership intent (a new subject of kind 40, [#706](https://github.com/allamiro/vtop-engine/issues/706)), which a level-9 release reads as a newer format; such a release already refuses the raise to 10 at open (next row). Level 11 ([#727](https://github.com/allamiro/vtop-engine/issues/727)) adds no kind, tag or category. It changes what applying a grant does: a range's old transition records, except those of established promotions, are folded into one record a run. A folded record names its first and last epoch, as a transition record always has, and every release since v0.11.0 reads one that covers several epochs. The level is there so that every voter folds at the same command, and a level-9 or level-10 release refuses the raise to it at open (next row). Level 12 (from v0.14.0) adds two command kinds, 42 and 43, two value tags, 27 and 28, and key category 24, for [what each replica of a range confirmed](#level-12-replica-positions). No release writes them yet, so nothing but the raise itself reaches a log, and a level-11 release refuses that at open. The `meta` forward cell runs the published releases on a directory raised to the current build's highest level and expects them to refuse it and change nothing (`expected.yaml`) |
+| A metadata log entry or snapshot record from a raised feature level | The voter refuses to start, saying *newer format*, and changes nothing. That holds for a new command kind, log entry kind, value tag or key category, and for the enum values inside records ([#763](https://github.com/allamiro/vtop-engine/pull/763)). A raise whose level a release does not support is not such a record: the command is one it decodes. Releases before v0.11.0 apply it as a rejection; v0.11.0 and later refuse it (next row). | One-way at the raise, which is operator-gated and permanent. The notes say which level first puts a new kind in the log. | Partly. Level 8 adds no kind: v0.10.1 reads it, and v0.8.0 and v0.9.0 (level 7) open the directory and take writes: they report level 3 while the raise is still in the log (they apply it as a rejection) and level 8 once it is inside a snapshot (they install the snapshot as it is), so the downgrade is silent, not refused. Level 9 is the first raise that adds one: from it, a cluster command is committed with its actor (command kind 40, [#706](https://github.com/allamiro/vtop-engine/issues/706)), which no release before v0.11.0 decodes. Level 10 adds a membership intent (a new subject of kind 40, [#706](https://github.com/allamiro/vtop-engine/issues/706)), which a level-9 release reads as a newer format; such a release already refuses the raise to 10 at open (next row). Level 11 ([#727](https://github.com/allamiro/vtop-engine/issues/727)) adds no kind, tag or category. It changes what applying a grant does: a range's old transition records, except those of established promotions, are folded into one record a run. A folded record names its first and last epoch, as a transition record always has, and every release since v0.11.0 reads one that covers several epochs. The level is there so that every voter folds at the same command, and a level-9 or level-10 release refuses the raise to it at open (next row). Level 12 (from v0.14.0) adds two command kinds, 42 and 43, two value tags, 27 and 28, and key category 24, for [what each replica of a range confirmed](#level-12-replica-positions). Before the raise nothing writes one. After it, leaders write command 42 with their renewals, and a level-11 release refuses the raise itself at open. The `meta` forward cell runs the published releases on a directory raised to the current build's highest level and expects them to refuse it and change nothing (`expected.yaml`) |
 | A metadata directory whose recorded feature level is above the binary's | v0.11.0 and later refuse it, naming the directory's level, their own and what to do (run a newer binary), and change nothing: at open (a snapshot, a raise in the log, or the applied state), when a follower is sent a snapshot above its level, and when a raise above its level is applied. A refused raise stops that voter's Raft engine instead of continuing. So did a refused snapshot before v0.12.17; from v0.12.17 on the voter goes on without the snapshot, warns, and does not catch up until it is upgraded. **Releases before v0.11.0 do not have the check.** v0.8.0 and v0.9.0 (level 7) open a level-8 directory and take writes, reporting level 3 when the raise is still in the log (applied as a rejection) and level 8 once it is inside a snapshot (installed as it is). Published releases cannot change. | Refuse. A raise never reaches the log from a leader below its level, so the case is a downgraded voter, a directory restored over a newer one, or a voter that was not upgraded before the raise ([#758](https://github.com/allamiro/vtop-engine/pull/758) holds a raise back from level 8 while a voter is below it). | Yes: the unit and Raft tests of the vtop-meta crate; the released-binary fixtures ([#846](https://github.com/allamiro/vtop-engine/pull/846)) show what v0.8.0 and v0.9.0 do; the `meta` forward cell and live-chaos scenario 22 showed v0.11.x refusing a directory raised to 11 |
 | A metadata snapshot over 256 MiB (from v0.12.17 on a snapshot may hold 512 MiB) | A release before v0.12.17 refuses the file, saying `snapshot payload exceeds its bound`, and does not start. | One-way, and not gated by an operator: the state grows to it. Named in the notes of v0.12.17. `vtop_meta_snapshot_bytes` shows how near it is. | Partly: a unit test of the vtop-meta crate reads lengths above 256 MiB |
 | A segment v2 directory | Every release since v0.5.0 reads v2. | Supported. A later segment version follows [reader first](#reader-first). | No |
@@ -399,10 +399,34 @@ every record below it was confirmed by a majority of the replicas. An election
 cannot learn this from the replicas themselves. A replica whose disk was put
 back to an older copy answers in good faith with less than it once confirmed.
 
-**Nothing uses this yet.** No leader reports positions, no election reads them,
-and no command of `vtopctl` accepts lost records in the new form. Raising the
-level today protects against nothing it did not protect against before. There
-is no reason to raise to 12 for it, and the raise cannot be taken back.
+**No election reads them yet.** From v0.14.0 a leader with followers reports
+the positions with its lease renewals, from five minutes after the raise at the
+latest. A candidate does not ask for them and does not know why metadata refuses
+its promotion, and no command of `vtopctl` accepts lost records in the new form.
+So there is no reason to raise to 12 for it, and the raise cannot be taken back.
+
+What a leader does at level 12:
+
+- It reports only under a grant whose promotion is recorded, and only what its
+  followers confirmed under that grant. A range with one replica reports
+  nothing, nor does one whose lease an operator granted without a deadline,
+  because nothing renews that one.
+- If metadata does not take a report, the leader renews with command 29 in the
+  same round and reports again later. A report that gets no answer is followed
+  by a renewal without one. The first report of a grant goes one poll interval
+  after the promotion. No lease is lost for a report, with one exception:
+- When metadata answers that the leader lacks confirmed records, the leader
+  stops, hands the lease back, and lets the other replicas go first for twice
+  the length of the lease.
+- When a follower comes back with fewer records than it confirmed under the
+  same grant, the leader first has its position recorded, with a renewal that
+  comes early for it, and sends the records after that. Until then the follower
+  is out. Below level 12 it gets the records at once, and so it does once
+  metadata refused a report, or three in a row failed, while the lease was
+  renewed without them. The leader says so once and tries again after five
+  minutes. See
+  `vtop_broker_follower_behind_confirmed` in
+  [the metrics](../NODE_OBSERVABILITY.md).
 
 What the level allows:
 
@@ -446,7 +470,8 @@ A renewal is refused with error 8, `RecordsMissing`, when the holder lacks
 confirmed records. A late answer can carry it too, so a data node goes by the
 answer to its newest renewal only.
 
-The size, for a range of three replicas: a renewal is 180 bytes instead of 90,
+The size, for a range of three replicas, where a renewal goes into the metadata
+log every 5 seconds by default: a renewal is 180 bytes instead of 90,
 and 32 more for each further follower, up to 31 followers and 1,108 bytes. The
 record in the state is 163 bytes, and at most 1,323.
 

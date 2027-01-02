@@ -767,6 +767,7 @@ struct FollowerGauges {
     lag_records: IntGaugeVec,
     connected: IntGaugeVec,
     below_catch_up_horizon: IntGaugeVec,
+    behind_confirmed: IntGaugeVec,
 }
 
 impl FollowerGauges {
@@ -794,15 +795,23 @@ impl FollowerGauges {
                  rebuild (#881)",
                 &["follower"],
             )?,
+            behind_confirmed: gauge_vec(
+                "broker_follower_behind_confirmed",
+                "1 while the follower holds fewer records than it confirmed to this leader: its \
+                 disk went back to an older copy or was replaced, and this leader is sending it \
+                 the records again",
+                &["follower"],
+            )?,
         })
     }
 
-    fn members(&self) -> [&dyn Collector; 4] {
+    fn members(&self) -> [&dyn Collector; 5] {
         [
             &self.durable_offset,
             &self.lag_records,
             &self.connected,
             &self.below_catch_up_horizon,
+            &self.behind_confirmed,
         ]
     }
 
@@ -826,6 +835,9 @@ impl FollowerGauges {
         self.below_catch_up_horizon
             .with_label_values(&labels)
             .set(i64::from(link.below_catch_up_horizon));
+        self.behind_confirmed
+            .with_label_values(&labels)
+            .set(i64::from(link.behind_confirmed));
     }
 
     /// This node does not lead, so it has no followers. A value left
@@ -837,6 +849,7 @@ impl FollowerGauges {
             &self.lag_records,
             &self.connected,
             &self.below_catch_up_horizon,
+            &self.behind_confirmed,
         ] {
             vec.reset();
         }

@@ -242,7 +242,7 @@ pub const TRANSITION_FOLDING_FEATURE_LEVEL: u32 = 11;
 /// [`MetadataError::RecordsMissing`].
 ///
 /// What differs from level 11 differs only once a leader has reported positions
-/// of the range, which no release does yet. A renewal and a promotion are refused
+/// of the range. A renewal and a promotion are refused
 /// to a holder whose log ends below the recorded mark, and a promotion that names
 /// a quorum without the holder's own answer is refused. A change of the replica
 /// set removes the removed member's position. A promotion under an operator's
@@ -1548,8 +1548,7 @@ pub enum MetadataCommand {
         lease_duration_ms: u64,
     },
     /// [`MetadataCommand::RenewRangeLease`] together with what the range's
-    /// replicas confirmed, from [`REPLICA_POSITIONS_FEATURE_LEVEL`]. No release
-    /// sends one yet.
+    /// replicas confirmed, from [`REPLICA_POSITIONS_FEATURE_LEVEL`].
     ///
     /// Judged as a plain renewal first, and refused where that is. Then refused
     /// with [`MetadataError::RecordsMissing`] when `holder_log_end` is below

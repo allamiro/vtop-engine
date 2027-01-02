@@ -15,6 +15,7 @@ vtop_broker_epoch_history_write_pending gauge range,topic
 vtop_broker_epochs_not_used_total counter range,topic
 vtop_broker_fetched_bytes_total counter
 vtop_broker_fetched_records_total counter
+vtop_broker_follower_behind_confirmed gauge follower
 vtop_broker_follower_below_catch_up_horizon gauge follower
 vtop_broker_follower_connected gauge follower
 vtop_broker_follower_durable_offset gauge follower
