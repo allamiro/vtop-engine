@@ -2067,8 +2067,8 @@ impl AdminClient {
     /// reported it.
     ///
     /// A metadata node that predates the read refuses its kind; every other
-    /// member is asked before that is believed, and then it arrives as an error
-    /// [`predates_replica_positions_read`] recognizes.
+    /// member is asked before that is believed, or the one that leads is enough, and
+    /// then it arrives as an error [`predates_replica_positions_read`] recognizes.
     pub async fn read_range_replica_positions(
         &self,
         topic_uuid: uuid::Uuid,
@@ -2308,6 +2308,13 @@ impl AdminClient {
     /// (unreachable, or mid-election with no leader to name), the tier was
     /// not fully checked and the error says so instead, so it is never
     /// taken for "the tier predates the request" (review of #996).
+    ///
+    /// Unless one that refused it leads. Then the request is the leader's to
+    /// serve, and nothing that it is about can be in the state: each of them
+    /// needs a feature level that an older leader cannot have. That is where an
+    /// upgrade stands whose followers went first: they name a leader that was
+    /// asked already. What they say is not enough, for another one may lead since
+    /// then. The refusing member has to serve a linearizable read afterwards.
     async fn round_trip_past_older<T>(
         &self,
         request: VtpmFrame,
@@ -2327,6 +2334,7 @@ impl AdminClient {
         let candidates = self.candidates.len();
         let mut asked = vec![false; candidates];
         asked[first] = true;
+        let mut refused = vec![first];
         let mut next = (0..candidates).find(|index| !asked[*index]);
         let mut unanswered: Option<TransportError> = None;
         while let Some(index) = next {
@@ -2356,6 +2364,7 @@ impl AdminClient {
                             }
                             return answer;
                         }
+                        refused.push(index);
                     }
                 },
                 // Another member could lead by now, and write a second one.
@@ -2367,6 +2376,15 @@ impl AdminClient {
                 Err(none) => unanswered = Some(none.error),
             }
             next = (0..candidates).find(|index| !asked[*index]);
+        }
+        if unanswered.is_some() {
+            // Any range will do, and there does not have to be one.
+            let none = uuid::Uuid::nil();
+            for index in refused {
+                if self.leadership_proven(index, none, none).await.is_ok() {
+                    return refusal;
+                }
+            }
         }
         match (refusal, unanswered) {
             // A member that could not be asked may not predate it.
@@ -3728,6 +3746,76 @@ mod tests {
             .unwrap_err();
         assert!(predates_replica_positions_read(&error), "{error}");
         assert!(!predates_audit_tail_read(&error), "{error}");
+    }
+
+    /// Followers are upgraded first, as the documentation says, and they name a leader
+    /// that predates the read. So there are no positions, and a data node that is
+    /// upgraded too has to hear just that, or it is not promoted until the last
+    /// metadata node is upgraded. It is known while a third one is down, and not while
+    /// the one that was the leader cannot show that it still is.
+    #[tokio::test]
+    async fn a_leader_that_predates_a_read_speaks_for_the_tier() {
+        let follower = answering(VtpmFrame {
+            kind: KIND_ADMIN_ERROR,
+            payload: AdminError {
+                message: "not the metadata leader".to_owned(),
+                not_leader: Some(NotLeaderHint {
+                    leader: Some(MetaNodeId(1)),
+                }),
+            }
+            .encode()
+            .unwrap(),
+        })
+        .await;
+        let leading = older_node("Leader", Some(1), true).await;
+        let cut_off = older_node("Leader", Some(1), false).await;
+        let down = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap()
+        };
+        let (topic, range) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        for (case, members, is_known) in [
+            (
+                "a follower names it",
+                vec![(1, leading), (2, follower)],
+                true,
+            ),
+            (
+                "the follower is asked first",
+                vec![(2, follower), (1, leading)],
+                true,
+            ),
+            (
+                "and the third is down",
+                vec![(1, leading), (2, follower), (3, down)],
+                true,
+            ),
+            ("it leads no more", vec![(1, cut_off), (2, follower)], false),
+            (
+                "only followers predate it, and the leader is down",
+                vec![(2, cut_off), (3, cut_off), (1, down)],
+                false,
+            ),
+        ] {
+            let client = candidates(&members);
+            let positions = client.read_range_replica_positions(topic, range).await;
+            let error = positions.expect_err(case);
+            assert_eq!(
+                predates_replica_positions_read(&error),
+                is_known,
+                "{case}: {error}"
+            );
+            let client = candidates(&members);
+            let error = client.read_cluster_versions(false).await.expect_err(case);
+            assert_eq!(
+                predates_cluster_versions_read(&error),
+                is_known,
+                "{case}: {error}"
+            );
+            let client = candidates(&members);
+            let error = client.backup(Uuid::from_u128(3)).await.expect_err(case);
+            assert_eq!(predates_backup_request(&error), is_known, "{case}: {error}");
+        }
     }
 
     /// A backup holds every name in the metadata and takes room on a voter's
