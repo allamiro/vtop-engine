@@ -116,6 +116,11 @@ impl Node {
 
     /// The same by the clock of `granted`.
     async fn is_led_since(&self, granted: CommandEnvelope) {
+        self.is_led_for(granted, 60_000).await;
+    }
+
+    /// The same under a lease of `lease_duration_ms`.
+    async fn is_led_for(&self, granted: CommandEnvelope, lease_duration_ms: u64) {
         for (node_uuid, addr) in [(LEADER, "n1:9300"), (FOLLOWER, "n2:9300")] {
             self.accepted(MetadataCommand::RegisterNode {
                 env: env(),
@@ -131,7 +136,7 @@ impl Node {
             range_uuid: RANGE,
             holder_node_uuid: LEADER,
             expected_range_generation: 0,
-            lease_duration_ms: 60_000,
+            lease_duration_ms,
         })
         .await;
         self.accepted(MetadataCommand::ReportPromotionOutcome {
@@ -1130,6 +1135,52 @@ async fn a_loss_is_not_accepted_by_a_clock_that_is_wrong() {
         stdout(&node.accept_lost(FOLLOWER, &accept).await);
         assert!(node.live().await.is_some());
     }
+}
+
+/// The clock of this machine is ahead by less than metadata tolerates, and the lease of
+/// the leader is shorter than that. So it looks like one that ran out, here and by the
+/// time in the command. Only a look at the lease for some seconds shows that it is renewed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_lease_is_seen_to_be_renewed_by_a_clock_that_is_a_little_ahead() {
+    const LEASE_MS: u64 = 4_000;
+    let node = start().await;
+    node.has_positions().await;
+    let a_little_ago = || CommandEnvelope {
+        issued_at_ms: env().issued_at_ms - 5_500,
+        ..env()
+    };
+    let consensus = &node.node.consensus;
+    consensus.set_leader_clock(move || a_little_ago().issued_at_ms);
+    node.is_led_for(a_little_ago(), LEASE_MS).await;
+    let renewed = || {
+        let mut renewal = renewal_at(a_little_ago(), 500, 520);
+        if let MetadataCommand::RenewRangeLeaseWithPositions {
+            lease_duration_ms, ..
+        } = &mut renewal
+        {
+            *lease_duration_ms = LEASE_MS;
+        }
+        renewal
+    };
+    node.accepted(renewed()).await;
+    let dir = node.dir.path();
+    let (path, _up) = replicas(dir, "r.yaml", &[(FOLLOWER, 480)]).await;
+    let accept = [&["--replicas", &path], &ACCEPT[..]].concat();
+    let leads = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            node.accepted(renewed()).await;
+        }
+    };
+    let out = tokio::select! {
+        out = node.accept_lost(FOLLOWER, &accept) => out,
+        () = leads => unreachable!("the leader goes on"),
+    };
+    let live = node.live().await;
+    assert_eq!(live, None, "a loss is accepted while the range is led");
+    let said = said_when_refused(out);
+    let renewed = "the lease of the range was renewed while this ran";
+    assert!(said.contains(renewed), "{said}");
 }
 
 /// The lease of the last leader has run out, and another replica gets it while this looks

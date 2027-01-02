@@ -158,8 +158,8 @@ fn everyone_who_ever_had_a_part_may_hold_the_records() {
         (asked, Err("refused".to_owned())),
     ];
     let mut shown = shown(3, holds);
-    shown.took_part = vec![ME, OTHER, led, asked];
-    shown.replica_set = Ok(vec![ME, member, led]);
+    shown.took_part = vec![ME, OTHER, led, member, asked];
+    shown.replica_set = Ok(vec![ME, member]);
     let json = shown.json();
     let may_hold = serde_json::json!([asked, member, led]);
     assert_eq!(json["may_hold_the_records"], may_hold);

@@ -327,7 +327,10 @@ fn established(view: &AdminTransitionView) -> Option<&PromotionOutcome> {
 }
 
 /// A lease that has run out by the clock of this machine may be a live one: the clock can
-/// be ahead. A leader that is there renews it, so that is waited for.
+/// be ahead. Metadata refuses an acceptance by a clock that is far ahead. By one that is
+/// only some seconds ahead it takes a short lease for one that ran out as well, or one
+/// whose renewal is late. A leader that is there renews it, so that is waited for. The same
+/// look finds an election that took place meanwhile.
 async fn is_still_led(
     meta_config: &Path,
     named: Named,

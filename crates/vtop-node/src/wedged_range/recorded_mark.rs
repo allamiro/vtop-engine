@@ -473,6 +473,13 @@ fn holds(cluster: &Cluster, node: usize) -> (u64, Option<u64>) {
 /// `lost`: how many records only A has now. Returns what A was promoted at last. All
 /// three are down.
 async fn went_back_to_a_newer_record(cluster: &mut Cluster, lost: u64) -> Led {
+    went_back_and_so_did_the_leader(cluster, lost, 0).await
+}
+
+/// The same, and the disk of A went back as well, by the last `gone` records. They were
+/// acknowledged too, and are on no disk any more. So A has more of them than C, and does
+/// not reach the mark either.
+async fn went_back_and_so_did_the_leader(cluster: &mut Cluster, lost: u64, gone: u64) -> Led {
     let lease = CONFIG.lease_duration;
     let mark = SHARED + lost;
     let first = cluster.led_first_by(A).await;
@@ -526,10 +533,19 @@ async fn went_back_to_a_newer_record(cluster: &mut Cluster, lost: u64) -> Led {
         let held = (mark, Some(first.fencing_epoch));
         assert_eq!(holds(cluster, node), held, "precondition: node {node}");
     }
-    cluster.report_up_to(mark, fourth, first.fencing_epoch, &[C]);
+    let copy_of_a = cluster.disks[A].snapshot();
+    for node in [A, C] {
+        cluster.send(fourth, node, mark..mark + gone);
+    }
+    let wrote_the_last = if gone > 0 { fourth } else { first };
+    cluster.report_up_to(mark + gone, fourth, wrote_the_last.fencing_epoch, &[C]);
 
     for node in [A, B, C] {
         cluster.kill(node).await;
+    }
+    if gone > 0 {
+        cluster.disks[A] = SimStorage::new();
+        cluster.disks[A].restore(&copy_of_a);
     }
     cluster.disks[C] = SimStorage::new();
     cluster.disks[C].restore(&older_copy);
@@ -640,17 +656,22 @@ async fn an_operator_who_names_the_wrong_replica_costs_no_record() {
 /// disk, and soon: what A answered in the meantime does not make it wait longer.
 #[tokio::test(start_paused = true)]
 async fn an_accepted_loss_takes_nothing_from_a_replica_that_holds_more() {
-    for is_replaced in [false, true] {
-        an_accepted_loss_beside_a_longer_replica(is_replaced).await;
+    for gone in [0, 1] {
+        for is_replaced in [false, true] {
+            an_accepted_loss_beside_a_longer_replica(gone, is_replaced).await;
+        }
     }
 }
 
+/// `gone`: how many of the last acknowledged records A has lost as well. With none it
+/// reaches the mark, and keeps the acceptance from being used. Otherwise all that speaks
+/// for it is that it holds more than C.
 /// `is_replaced`: B, which votes for C at last, comes back on a new disk.
-async fn an_accepted_loss_beside_a_longer_replica(is_replaced: bool) {
+async fn an_accepted_loss_beside_a_longer_replica(gone: u64, is_replaced: bool) {
     let _clock = virtual_clock::follow();
     let lease = CONFIG.lease_duration;
     let mut cluster = Cluster::new();
-    let led = went_back_to_a_newer_record(&mut cluster, 2).await;
+    let led = went_back_and_so_did_the_leader(&mut cluster, 2, gone).await;
     cluster.start_follower(A, 0);
     cluster.start(C);
     tokio::time::sleep(20 * lease).await;
