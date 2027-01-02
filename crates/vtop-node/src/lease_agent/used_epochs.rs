@@ -14,15 +14,24 @@
 //!
 //! Two kinds of node do not ask. A range with one replica has nobody to ask, and
 //! needs nobody: no other replica can hold different records under the same
-//! epoch. A node that holds records and has no history for them can prove no
-//! answer (#577), so it leads only under an operator's attestation, and only a
-//! campaign finds out about that. It campaigns as before.
+//! epoch. If metadata is behind its own history and an operator lets it go on, it
+//! takes epochs until one is above that. A node that holds records and has no
+//! history for them can prove no answer (#577), so it leads only under an operator's
+//! attestation, and only a campaign finds out about that. It campaigns whatever the
+//! others say, unless one of them shows that metadata is behind. If they hold more
+//! records it can leave the lease to them first, for
+//! [`QUORUM_MISS_STEP_BACK_ROUNDS`] polls.
 //!
 //! A node that starts can find its own lease still running. It asks before it uses
 //! that one too, and mostly it does not: the process before it led under that epoch,
 //! or a follower has seen it. Then it takes a new epoch at once, or lets the lease
 //! run out if the grant is young, or if the process before may only be paused
 //! ([`LeaseAgent::judge_own_lease`]). A range with one replica always waits for that.
+//!
+//! All that is for a range that metadata cannot be too old for: one that nobody led
+//! since it has a lease, or one whose numbers metadata has caught up with. Where a
+//! replica knows more than metadata granted, [`super::metadata_behind`] stops the node
+//! before it takes any epoch.
 //!
 //! What is not covered: a replica whose number is too low (see
 //! [`vtop_broker::fencing_epochs::KnownEpochs`]), and a replica of an older release,
@@ -58,7 +67,7 @@ impl EpochAnswer {
     /// The highest epoch it knows, `None` when it cannot tell. A replica of an
     /// older release does not say a number, and the last epoch of its history
     /// has to do.
-    fn number(&self) -> Option<u64> {
+    pub(super) fn number(&self) -> Option<u64> {
         let last = self.last_epoch.unwrap_or(0);
         match self.highest {
             HighestEpoch::AtLeast(epoch) => Some(epoch.max(last)),
@@ -67,7 +76,7 @@ impl EpochAnswer {
         }
     }
 
-    fn holds_records(&self) -> bool {
+    pub(super) fn holds_records(&self) -> bool {
         self.next_offset != Some(0)
     }
 }
@@ -78,7 +87,7 @@ pub type Enough<'a> = &'a (dyn Fn(&[EpochAnswer]) -> bool + Send + Sync);
 
 /// What the answers come to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Count {
+pub(super) struct Count {
     /// Whether a request may follow: a majority could vote, and the answers with
     /// a number share a member with every majority.
     enough: bool,
@@ -284,7 +293,7 @@ pub(super) struct UsedEpochs {
 
 impl LeaseAgent {
     /// The replicas this node would need, unless it is a range of one.
-    fn others_to_ask(&self) -> Option<Arc<dyn QuorumProbe>> {
+    pub(super) fn others_to_ask(&self) -> Option<Arc<dyn QuorumProbe>> {
         let probe = self.promoter.probe.clone()?;
         (probe.replication_factor() > 1).then_some(probe)
     }
@@ -340,6 +349,22 @@ impl LeaseAgent {
         view: &vtop_meta::AdminReadRangeLeaseResponse,
         fencing_epoch: u64,
     ) -> Result<OwnLease, String> {
+        // An operator named this node although metadata is behind it. Whatever was
+        // heard before says nothing about this lease then.
+        if self
+            .behind
+            .climbs_above
+            .is_some_and(|number| fencing_epoch <= number)
+        {
+            let from = self.behind.climbs_from;
+            let is_of_this_climb = from.is_some_and(|from| fencing_epoch > from);
+            let at_once = is_of_this_climb || self.others_to_ask().is_some();
+            return Ok(if at_once {
+                OwnLease::IsReplaced(None)
+            } else {
+                OwnLease::RunsOut
+            });
+        }
         let used = &self.used_epochs;
         if used.cleared.is_some() || used.basis != Basis::NotAsked {
             if self.grant_stands(fencing_epoch) {
@@ -564,9 +589,8 @@ impl LeaseAgent {
         view: &vtop_meta::AdminReadRangeLeaseResponse,
         heard: Option<Basis>,
     ) -> Result<Option<(u64, LeaseExpiry)>, String> {
-        let mut generation = view.range_generation;
         let Some(probe) = self.others_to_ask() else {
-            return self.acquire(generation).await;
+            return self.take_one_above_its_own(view).await;
         };
         // Always before the request: what the replicas say afterwards may name
         // the very grant it is for.
@@ -586,11 +610,18 @@ impl LeaseAgent {
         if self.gives_way(view.fencing_epoch).await {
             return Ok(None);
         }
-        loop {
+        // No more than these in one round. Only a node that an operator named needs
+        // more, and it goes on with the next one.
+        //
+        // A grant raises the generation by one. If anything else did too, the next
+        // request is refused, and the next round reads the lease.
+        let first = view.range_generation;
+        for generation in first..=first + EPOCH_CLIMB_LIMIT {
             let granted = self.acquire(generation).await?;
             let Some((fencing_epoch, _)) = granted else {
                 return Ok(None);
             };
+            self.behind.metadata_is_at(fencing_epoch);
             if basis == Basis::WithoutAHistory {
                 self.promoter.unchecked_epoch = Some(fencing_epoch);
             }
@@ -617,8 +648,9 @@ impl LeaseAgent {
                      is wrong. Otherwise metadata was most likely restored from an older copy: \
                      see \"The metadata tier\" in docs/operate/backup-and-recovery.md"
                 );
-            } else {
-                // Each of them, so that the log says what became of every epoch.
+            } else if used_epoch.saturating_sub(fencing_epoch) <= EPOCH_CLIMB_LIMIT {
+                // Each of them, so that the log says what became of every epoch. Those
+                // further below are in the line above, all up to used_epoch.
                 tracing::info!(
                     range = %self.range_uuid,
                     node = %self.node_uuid,
@@ -628,10 +660,35 @@ impl LeaseAgent {
                      and it is taking the next one"
                 );
             }
-            // A grant raises the generation by one. If anything else did too,
-            // the next request is refused, and the next round reads the lease.
-            generation += 1;
         }
+        Ok(None)
+    }
+
+    /// For a range with one replica: the next epoch. Above those in this node's own
+    /// history, if it goes on although metadata is behind that: a history does not take
+    /// a lower one, and its records would be filed under another epoch than they have.
+    async fn take_one_above_its_own(
+        &mut self,
+        view: &vtop_meta::AdminReadRangeLeaseResponse,
+    ) -> Result<Option<(u64, LeaseExpiry)>, String> {
+        let above = self.behind.climbs_above.unwrap_or(0);
+        if above > 0 {
+            self.behind.climbs_from.get_or_insert(view.fencing_epoch);
+        }
+        // As above: a grant raises the generation by one, and the next round goes on.
+        let first = view.range_generation;
+        for generation in first..=first + EPOCH_CLIMB_LIMIT {
+            let granted = self.acquire(generation).await?;
+            let Some((fencing_epoch, _)) = granted else {
+                return Ok(None);
+            };
+            self.behind.metadata_is_at(fencing_epoch);
+            if fencing_epoch > above {
+                return Ok(granted);
+            }
+            self.promoter.refusals.record_unused_epoch();
+        }
+        Ok(None)
     }
 
     /// Whether this node leaves the free lease to the replicas that hold more, for
@@ -671,21 +728,27 @@ impl LeaseAgent {
         self.used_epochs.others_hold_more = false;
         self.used_epochs.enough_told = false;
         let has_a_history = probe.candidate_history_is_provable();
-        if !has_a_history && self.promoter.attestation_here().await.is_none() {
-            return Ok(Some(Basis::WithoutAHistory));
-        }
+        let asks_nobody = !has_a_history && self.promoter.attestation_here().await.is_none();
         // Whether a replica without records counts depends on the recorded set,
         // and before its first campaign a node has not read it.
         self.promoter.recorded_replica_set = self.read_recorded_replica_set().await?;
         let (answers, count) = self.hear_the_replicas(probe, recorded).await;
+        let size = probe.replication_factor();
+        let judged = self.hold_the_answers_against_metadata(&answers, size, recorded);
+        let Some(above) = judged.await? else {
+            return Ok(None);
+        };
+        if asks_nobody {
+            return Ok(Some(Basis::WithoutAHistory));
+        }
         self.used_epochs.enough_told = count.enough;
         let used = if has_a_history && count.enough {
-            count.used
+            count.used.max(above)
         } else if !has_a_history || self.promoter.attestation_here().await.is_some() {
             // The operator named this node's log, and accepts what that can
             // lose. The grant has to be above every epoch that is known, or was
             // in an earlier round.
-            self.used_epochs.highest_heard
+            self.used_epochs.highest_heard.max(above)
         } else {
             self.leave_it_without_a_majority(probe, recorded, &answers);
             return Ok(None);
@@ -695,7 +758,10 @@ impl LeaseAgent {
             .filter(|answer| used > 0 && answer.number() >= Some(used))
             .map(|answer| answer.node_uuid)
             .collect();
-        if used.saturating_sub(recorded) > EPOCH_CLIMB_LIMIT {
+        // An operator who names a node wants the range to go on, however far that is.
+        if used.saturating_sub(recorded) > EPOCH_CLIMB_LIMIT
+            && self.promoter.attestation_here().await.is_none()
+        {
             self.leave_it_out_of_reach(recorded, used);
             return Ok(None);
         }
@@ -716,7 +782,7 @@ impl LeaseAgent {
     /// majority that holds records is enough, as long as metadata can get above
     /// what it names, and nobody in it holds more than this node; otherwise
     /// everybody is heard who can be.
-    async fn hear_the_replicas(
+    pub(super) async fn hear_the_replicas(
         &mut self,
         probe: &Arc<dyn QuorumProbe>,
         recorded: u64,
@@ -724,9 +790,16 @@ impl LeaseAgent {
         let size = probe.replication_factor();
         let me = self.node_uuid;
         let empty = self.promoter.empty_replicas_foreseen();
+        // If one named a number above metadata's, silence does not take it back before
+        // the time is up.
+        let has_to_hear = self.behind.has_to_hear();
+        let has_answered = |answers: &[EpochAnswer], node: &Uuid| {
+            answers.iter().any(|answer| answer.node_uuid == *node)
+        };
         let settled = |answers: &[EpochAnswer]| {
             let count = count(answers, size, me, &empty);
             count.enough
+                && has_to_hear.iter().all(|node| has_answered(answers, node))
                 && count.used.saturating_sub(recorded) <= EPOCH_CLIMB_LIMIT
                 && answers.iter().all(EpochAnswer::holds_records)
                 && votes_for(me, answers, size, &empty) != Votes::Open
@@ -896,8 +969,12 @@ impl LeaseAgent {
              by an older or a new copy, stop the data nodes and restore the metadata they \
              followed (docs/PRODUCTION_HA.md). If that is not possible, start all replicas of the \
              range, and once one leads, rebuild each replica in named_by from it with \
-             `vtopctl node repair`. In a new range that holds no records, set fencing_epoch \
-             in that replica's configuration to 0 and remove its empty data directory"
+             `vtopctl node repair`. If none leads then either, the last resort is `vtopctl node \
+             promote-unproven`, which loses every record that the replica it names does not hold. \
+             Copy every data_dir and every metadata directory first, and take the steps under \
+             VtopMetadataBehind in docs/operate/runbooks.md. In a new range that holds no records, \
+             set fencing_epoch in that replica's configuration to 0 and move its data directory \
+             away"
         );
     }
 }

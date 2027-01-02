@@ -328,6 +328,46 @@ async fn a_renewal_during_the_leader_build_counts_for_the_leader() {
     agent.abort();
 }
 
+/// The agent stops serving its epoch while the leader is built, as when it finds
+/// metadata older than the replicas. There is no leader yet that it could tell. It says
+/// so once and takes no lease after that, so the build must not bring the epoch back.
+/// Nor does a promotion that is completed late for a leader that stands.
+#[tokio::test(start_paused = true)]
+async fn a_leader_is_not_completed_at_an_epoch_that_was_suspended_meanwhile() {
+    let _clock = virtual_clock::follow();
+    let (mut node, agent) = Candidate::new(0);
+    let agent = tokio::spawn(agent);
+    let own = node.granted().await;
+    agent.abort();
+    node.stop_following();
+    node.publisher.suspend(own);
+    let (set, epochs) = node.log();
+    let broker = Arc::new(
+        LocalBroker::with_meta_fencing_epoch(set, epochs, range(), own, node.meta.clone()).unwrap(),
+    );
+    let complete = || {
+        let leading = Arc::new(LeadingDemoteAdapter {
+            broker: Arc::clone(&broker),
+            inner: Arc::new(crate::lease_agent::BrokerLeasePublisher::new(Arc::clone(
+                &broker,
+            ))),
+        });
+        node.publisher.complete_promotion(leading, own, None, &[])
+    };
+    assert!(!complete(), "the agent has stopped serving it");
+    assert!(!node.meta.lease_active());
+
+    // A suspension can be over before the build is.
+    node.publisher.promote(own, None, &[]);
+    assert!(complete());
+    assert!(node.meta.lease_active());
+
+    node.publisher.promote(own, None, &[]);
+    node.publisher.suspend(own);
+    assert!(!complete());
+    assert!(!node.meta.lease_active());
+}
+
 /// A fresh start. Before its first lease read the node cannot tell the holder
 /// of its configured epoch from any other member, so it takes nothing from
 /// either; its first poll names the holder, which is served from then on.

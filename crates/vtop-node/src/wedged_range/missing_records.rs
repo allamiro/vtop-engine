@@ -315,7 +315,7 @@ async fn a_named_leader_goes_on_when_the_records_come_back() {
 }
 
 /// `vtopctl meta grant-range-lease`, until no candidate holds the lease.
-async fn operator_grants(cluster: &Cluster, holder: usize) {
+pub(super) async fn operator_grants(cluster: &Cluster, holder: usize) {
     for _ in 0..1_000 {
         let (_, answer) = cluster.metadata.apply(&MetadataCommand::GrantRangeLease {
             env: CommandEnvelope {

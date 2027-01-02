@@ -80,12 +80,17 @@ impl Cluster {
 
     /// `vtopctl node promote-unproven --replica <node>`.
     pub(super) fn attest(&self, node: usize) {
+        self.attest_at(node, wall_ms());
+    }
+
+    /// The same, by the clock of the operator's machine.
+    pub(super) fn attest_at(&self, node: usize, issued_at_ms: i64) {
         let (_, answer) = self
             .metadata
             .apply(&MetadataCommand::AttestUnprovenPromotion {
                 env: CommandEnvelope {
                     request_id: Uuid::new_v4(),
-                    issued_at_ms: wall_ms(),
+                    issued_at_ms,
                 },
                 topic_uuid: TOPIC,
                 range_uuid: RANGE,

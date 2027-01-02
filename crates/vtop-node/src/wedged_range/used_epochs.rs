@@ -2,11 +2,15 @@
 //!
 //! Metadata that was restored from an older copy grants epochs a second time.
 //! The replicas still know them, so a node asks them before it campaigns, and
-//! leads above what they name. Here metadata is that older copy.
+//! leads above what they name. Where metadata has a promotion of the range, a
+//! number above its own stops the node instead ([`older_metadata`]). So most
+//! clusters here have metadata without one ([`Cluster::led_without_a_record`]).
 
 use super::*;
 use std::path::Path;
 
+/// Metadata that is older than the replicas.
+mod older_metadata;
 /// A node that is restarted while its own lease still runs.
 mod own_lease;
 
@@ -55,6 +59,16 @@ impl Cluster {
             cluster.send(first, node, 0..RECORDS);
         }
         cluster.stop_all().await;
+        cluster
+    }
+
+    /// [`Self::led_once`], and metadata has the epoch and no promotion: as where a
+    /// range was led before it had leases, or its metadata was made anew.
+    async fn led_without_a_record() -> Self {
+        let cluster = Self::led_once().await;
+        cluster.metadata.restore(&Metadata::with_the_range().copy());
+        assert_eq!(cluster.grant_to_the_unreachable(A), FIRST);
+        tokio::time::sleep(2 * LEASE).await;
         cluster
     }
 
@@ -132,10 +146,10 @@ impl Cluster {
 /// The three steps to two different records under one epoch. A leads a second
 /// time with the vote of C, which is behind, so C's history does not name the
 /// epoch: only the file with the leader's history does. A writes records that
-/// reach nobody. Metadata is restored from a copy that lacks this epoch, and B
-/// leads. Had it been under the same epoch, A's log would look like B's and be
-/// the longer one, and A would take the range from C, which holds what B
-/// acknowledged.
+/// reach nobody. Metadata is restored from a copy that lacks this epoch. Nobody
+/// leads until an operator names B. Had B led under the same epoch, A's log would
+/// look like B's and be the longer one, and A would take the range from C, which
+/// holds what B acknowledged.
 #[tokio::test(start_paused = true)]
 async fn an_epoch_that_only_the_leaders_history_names_is_not_used_again() {
     let _clock = virtual_clock::follow();
@@ -170,6 +184,8 @@ async fn an_epoch_that_only_the_leaders_history_names_is_not_used_again() {
     assert_eq!(named.last().map(|last| last.epoch), Some(FIRST));
     assert_eq!(cluster.highest_epoch(C), Some(used), "precondition");
     cluster.start(B);
+    cluster.stays_stopped(B).await;
+    cluster.attest(B);
     let third = cluster
         .leader_after(FIRST, SOON)
         .await
@@ -306,7 +322,7 @@ async fn a_node_that_enough_others_can_elect_does_not_give_way() {
 #[tokio::test(start_paused = true)]
 async fn a_late_grant_is_held_against_what_the_replicas_said() {
     let _clock = virtual_clock::follow();
-    let mut cluster = Cluster::led_once().await;
+    let mut cluster = Cluster::led_without_a_record().await;
     let first = *cluster.led.lock().unwrap().last().expect("A led");
     for node in [B, C] {
         cluster.start_follower(node, 0);
@@ -335,7 +351,7 @@ async fn a_late_grant_is_held_against_what_the_replicas_said() {
 async fn a_node_climbs_above_what_a_majority_may_have_followed() {
     let _clock = virtual_clock::follow();
     for gap in [1, 100, 256, 257] {
-        let mut cluster = Cluster::led_once().await;
+        let mut cluster = Cluster::led_without_a_record().await;
         cluster.adopted(B, FIRST + gap);
         cluster.heard_of(C, FIRST + gap);
         cluster.start_follower(B, 0);
@@ -362,16 +378,16 @@ async fn a_node_climbs_above_what_a_majority_may_have_followed() {
     }
 }
 
-/// An epoch that only one replica names does not matter while the others are up.
-/// While one of them is down it stops the range, also where it comes from the
-/// only one that answers beside the node that asks: that epoch may have been
-/// used. No epoch is taken meanwhile, and the range has a leader as soon as the
-/// other is back.
+/// An epoch far above metadata's that only one replica names does not matter while
+/// the others are up. While one of them is down it stops the range, also where it
+/// comes from the only one that answers beside the node that asks: that epoch may
+/// have been used. No epoch is taken meanwhile, and the range has a leader as soon
+/// as the other is back.
 #[tokio::test(start_paused = true)]
 async fn an_epoch_that_only_one_replica_names_counts_while_another_is_missing() {
     const NAMED: u64 = 900;
     let _clock = virtual_clock::follow();
-    let mut cluster = Cluster::led_once().await;
+    let mut cluster = Cluster::led_without_a_record().await;
     cluster.adopted(B, NAMED);
     cluster.start_follower(B, 0);
     cluster.start_follower(C, 0);
@@ -381,18 +397,20 @@ async fn an_epoch_that_only_one_replica_names_counts_while_another_is_missing() 
         .await
         .expect("A and C do not know that epoch");
     assert_eq!((led.node, led.fencing_epoch), (A, FIRST + 1));
-
     cluster.stop_all().await;
+
+    let mut cluster = Cluster::led_without_a_record().await;
+    cluster.adopted(B, NAMED);
     cluster.start_follower(B, 0);
     cluster.start(A);
     assert_eq!(cluster.highest_epoch(B), Some(NAMED), "precondition");
     cluster.nobody_campaigns(A).await;
     cluster.start_follower(C, 0);
     let led = cluster
-        .leader_after(FIRST + 1, LEASE)
+        .leader_after(FIRST, LEASE)
         .await
         .expect("a leader in the round that hears C");
-    assert_eq!((led.node, led.fencing_epoch), (A, FIRST + 2));
+    assert_eq!((led.node, led.fencing_epoch), (A, FIRST + 1));
 }
 
 /// An operator's attestation does without the majority that could tell, and not
@@ -404,7 +422,7 @@ async fn an_attested_leader_takes_an_epoch_above_every_one_that_is_known() {
     const KNOWN: u64 = FIRST + 3;
     let _clock = virtual_clock::follow();
     for loses_an_answer in [false, true] {
-        let mut cluster = Cluster::led_once().await;
+        let mut cluster = Cluster::led_without_a_record().await;
         cluster.adopted(A, KNOWN);
         break_the_epoch_history(&cluster.disks[B].env(SEED));
         cluster.start_follower(B, 0);
@@ -434,7 +452,7 @@ async fn an_attested_leader_takes_an_epoch_above_every_one_that_is_known() {
 async fn an_attested_leader_remembers_the_number_of_a_replica_that_is_gone() {
     const KNOWN: u64 = FIRST + 3;
     let _clock = virtual_clock::follow();
-    let mut cluster = Cluster::led_once().await;
+    let mut cluster = Cluster::led_without_a_record().await;
     cluster.adopted(B, KNOWN);
     cluster.says(A, Says::CannotTell);
     cluster.start_follower(B, 0);
@@ -460,7 +478,7 @@ async fn an_attested_leader_remembers_the_number_of_a_replica_that_is_gone() {
 #[tokio::test(start_paused = true)]
 async fn a_replica_that_is_too_slow_to_say_is_not_counted() {
     let _clock = virtual_clock::follow();
-    let mut cluster = Cluster::led_once().await;
+    let mut cluster = Cluster::led_without_a_record().await;
     cluster.adopted(B, FIRST + 1);
     cluster.says(B, Says::Nothing);
     cluster.start_follower(B, 0);
@@ -483,7 +501,7 @@ async fn a_replica_that_is_too_slow_to_say_is_not_counted() {
 #[tokio::test(start_paused = true)]
 async fn an_answer_from_before_a_restore_does_not_count_in_a_later_round() {
     let _clock = virtual_clock::follow();
-    let mut cluster = Cluster::led_once().await;
+    let mut cluster = Cluster::led_without_a_record().await;
     let copy = cluster.metadata.copy();
     cluster.start_follower(B, 0);
     cluster.metadata.holds_back.send_replace(Some(node_id(A)));
@@ -580,7 +598,7 @@ async fn replicas_that_only_answer_in_turns_are_not_a_majority() {
 #[tokio::test(start_paused = true)]
 async fn a_replica_that_lost_its_disk_does_not_speak_against_an_epoch() {
     let _clock = virtual_clock::follow();
-    let mut cluster = Cluster::led_once().await;
+    let mut cluster = Cluster::led_without_a_record().await;
     cluster.adopted(C, FIRST + 1);
     cluster.kill_and_replace_the_disk(B).await;
     cluster.start_follower(B, 0);
@@ -660,7 +678,7 @@ async fn a_replica_that_cannot_tell_is_asked_again_each_round() {
 async fn a_pair_has_a_leader_while_one_of_the_two_cannot_tell() {
     let _clock = virtual_clock::follow();
     for damaged in [A, B] {
-        let mut cluster = Cluster::led_once().await;
+        let mut cluster = Cluster::led_without_a_record().await;
         cluster.record_set(0..2, 0);
         cluster.cannot_tell_from_now_on(damaged);
         cluster.adopted(A + B - damaged, FIRST + 1);
@@ -719,7 +737,7 @@ async fn a_replica_that_cannot_tell_can_again_once_it_leads() {
 async fn a_node_without_a_history_campaigns_and_uses_an_attestation_with_the_next_epoch() {
     const KNOWN: u64 = FIRST + 3;
     let _clock = virtual_clock::follow();
-    let mut cluster = Cluster::led_once().await;
+    let mut cluster = Cluster::led_without_a_record().await;
     break_the_epoch_history(&cluster.disks[A].env(SEED));
     cluster.heard_of(B, KNOWN);
     cluster.start_follower(B, 0);
