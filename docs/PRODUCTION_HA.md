@@ -1955,7 +1955,7 @@ Short procedures now; expand into a full ops runbook before go-live.
   leader can hold records that were never acknowledged, and lack others that
   were. If the last leader's disk is gone, see steps 1 and 2 of
   [the way back from a full epoch history](operate/runbooks.md#vtopjournalnearlyfull).
-  One exception, in releases after v0.13.3: the last leader's log says that it is
+  One exception, from v0.13.4: the last leader's log says that it is
   `missing acknowledged records` and `has stopped serving the range`. Then it is the
   one that lacks them. Start the replica that the line says holds them, on the disk
   it had: it can usually lead without this command ([the leader itself lost
