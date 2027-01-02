@@ -111,6 +111,11 @@ impl Node {
 
     /// Two nodes are registered, and one leads the range at epoch 1.
     async fn is_led(&self) {
+        self.is_led_since(env()).await;
+    }
+
+    /// The same by the clock of `granted`.
+    async fn is_led_since(&self, granted: CommandEnvelope) {
         for (node_uuid, addr) in [(LEADER, "n1:9300"), (FOLLOWER, "n2:9300")] {
             self.accepted(MetadataCommand::RegisterNode {
                 env: env(),
@@ -121,7 +126,7 @@ impl Node {
             .await;
         }
         self.accepted(MetadataCommand::AcquireRangeLease {
-            env: env(),
+            env: granted,
             topic_uuid: TOPIC,
             range_uuid: RANGE,
             holder_node_uuid: LEADER,
@@ -330,6 +335,8 @@ async fn a_loss_is_accepted_for_the_mark_that_was_shown_and_audited() {
     let audit_log = node.dir.path().join("audit.log");
     let (topic, range) = (TOPIC.to_string(), RANGE.to_string());
     let follower = FOLLOWER.to_string();
+    // The disk of the other one is gone.
+    let (left, _up) = replicas(node.dir.path(), "left.yaml", &[(FOLLOWER, 480)]).await;
     let run = |more: &[&str]| {
         let mut args = vec!["node", "accept-lost-records"];
         args.extend(["--meta-config", node.config.to_str().unwrap()]);
@@ -395,11 +402,25 @@ async fn a_loss_is_accepted_for_the_mark_that_was_shown_and_audited() {
         expected_fencing_epoch: 1,
     })
     .await;
+    // Nothing is offered or accepted before the replicas are asked.
     let text = stdout(&run(&[]).await);
+    assert!(text.contains("nobody asked the replicas"), "{text}");
+    assert!(!text.contains("--accepted-mark"), "{text}");
+    let said = refused(run(&with("500@1")).await);
+    assert!(said.contains("nobody asked the replicas"), "{said}");
+    assert_eq!(live().await, None);
+
+    let asking = |more: &[&'static str]| {
+        let args = [&["--replicas", &left], more].concat();
+        run(&args)
+    };
+    let text = stdout(&asking(&[]).await);
     for part in [
         "nobody holds the lease",
+        &format!("{FOLLOWER} ends at offset 480: at least 20 acknowledged record(s)"),
         "mark offset 500 epoch 1",
         &format!("{FOLLOWER} offset 480 epoch 1"),
+        &format!("{LEADER} is not in the --replicas file: it may hold the records"),
         "--accepted-mark 500@1 --i-accept-data-loss",
         "nothing was recorded",
     ] {
@@ -409,7 +430,7 @@ async fn a_loss_is_accepted_for_the_mark_that_was_shown_and_audited() {
     assert!(said.contains("--accepted-mark"), "{said}");
     let said = refused(run(&["--accepted-mark", "500@1"]).await);
     assert!(said.contains("--i-accept-data-loss"), "{said}");
-    let wrong = run(&with("480@1")).await;
+    let wrong = asking(&with("480@1")).await;
     let printed = String::from_utf8_lossy(&wrong.stdout).into_owned();
     refused(wrong);
     assert!(
@@ -418,7 +439,7 @@ async fn a_loss_is_accepted_for_the_mark_that_was_shown_and_audited() {
     );
     assert_eq!(live().await, None);
 
-    stdout(&run(&with("500@1")).await);
+    stdout(&asking(&with("500@1")).await);
     let live = live().await.expect("the acceptance is recorded");
     assert_eq!(live.replica_node_uuid, FOLLOWER);
     assert_eq!(live.operator, "oncall");
@@ -450,11 +471,11 @@ async fn a_loss_is_accepted_for_the_mark_that_was_shown_and_audited() {
     assert_eq!(params["operator"], "oncall");
     assert_eq!(params["accepted_mark"], "500");
     assert_eq!(params["accepted_mark_epoch"], "1");
-    // The run while the range was led, the one without the mark and the one without the
-    // word, all before sending.
+    // The run while the range was led, the one that asked nobody, the one without the mark
+    // and the one without the word, all before sending.
     let unsent = of("refused");
-    assert_eq!(unsent.len(), 3, "{log}");
-    for at in [0, 2] {
+    assert_eq!(unsent.len(), 4, "{log}");
+    for at in [0, 1, 3] {
         assert_eq!(unsent[at]["params"]["accepted_mark"], "500", "{log}");
     }
     assert_eq!(
@@ -620,11 +641,18 @@ async fn a_loss_is_not_accepted_while_a_replica_that_is_asked_holds_the_mark() {
         assert!(text.contains(part), "{part:?} is not in: {text}");
     }
     // Metadata answers the id of another request as it did then, and records nothing.
-    let with_id = [&accept[..], &["--request-id", &of_the_release]].concat();
+    let of_another = ["--replicas", &short, "--request-id", &of_the_release];
+    let with_id = [&accept[..], &of_another].concat();
     let out = run(FOLLOWER, &with_id).await;
     assert_eq!(out.status.code(), Some(1));
     let said = String::from_utf8(out.stderr).unwrap();
     assert!(said.contains("metadata has no acceptance"), "{said}");
+    let printed = String::from_utf8(out.stdout).unwrap();
+    assert!(!printed.contains("committed"), "{printed}");
+    let log = std::fs::read_to_string(&audit_log).unwrap();
+    let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(last["request_id"], of_the_release, "{log}");
+    assert_eq!(last["outcome"], "failure", "nothing was accepted: {log}");
 
     let id = Uuid::new_v4().to_string();
     let with_id = [&accept[..], &["--replicas", &short, "--request-id", &id]].concat();
@@ -642,6 +670,140 @@ async fn a_loss_is_not_accepted_while_a_replica_that_is_asked_holds_the_mark() {
     assert_eq!(out.status.code(), Some(1));
     let said = String::from_utf8(out.stderr).unwrap();
     assert!(said.contains("was used for replica"), "{said}");
+}
+
+/// The clock of this machine is an hour ahead of the nodes', so a live lease looks like
+/// one that ran out, to metadata too, which judges by the time in the command. The leader
+/// renews it, and that is seen. Once it is gone the loss is accepted. Then the one who
+/// accepted it asks for the same again after it was used up, and a script gets an object.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_that_is_renewed_has_not_run_out_whatever_the_clock_says() {
+    let node = start().await;
+    node.accepted(MetadataCommand::CreateTopic {
+        env: env(),
+        name: "events.v1".to_owned(),
+        topic_uuid: TOPIC,
+        root_range_uuid: RANGE,
+    })
+    .await;
+    node.accepted(MetadataCommand::SetFeatureLevel {
+        env: env(),
+        feature_level: REPLICA_POSITIONS_FEATURE_LEVEL,
+    })
+    .await;
+    let an_hour_ago = || {
+        let now = env();
+        CommandEnvelope {
+            issued_at_ms: now.issued_at_ms - 3_600_000,
+            ..now
+        }
+    };
+    let renewed = || match renewal(500, 520) {
+        MetadataCommand::RenewRangeLeaseWithPositions {
+            topic_uuid,
+            range_uuid,
+            holder_node_uuid,
+            expected_fencing_epoch,
+            lease_duration_ms,
+            holder_log_end,
+            mark,
+            followers,
+            ..
+        } => MetadataCommand::RenewRangeLeaseWithPositions {
+            env: an_hour_ago(),
+            topic_uuid,
+            range_uuid,
+            holder_node_uuid,
+            expected_fencing_epoch,
+            lease_duration_ms,
+            holder_log_end,
+            mark,
+            followers,
+        },
+        other => other,
+    };
+    node.is_led_since(an_hour_ago()).await;
+    node.accepted(renewed()).await;
+    let dir = node.dir.path();
+    let (left, _up) = replicas(dir, "left.yaml", &[(FOLLOWER, 480)]).await;
+    let (topic, range) = (TOPIC.to_string(), RANGE.to_string());
+    let (follower, id) = (FOLLOWER.to_string(), Uuid::new_v4().to_string());
+    let audit_log = dir.join("audit.log");
+    let mut args = vec!["--json", "node", "accept-lost-records"];
+    args.extend(["--meta-config", node.config.to_str().unwrap()]);
+    args.extend(["--topic", &topic, "--range", &range, "--replica", &follower]);
+    args.extend(["--replicas", &left, "--request-id", &id]);
+    args.extend(["--accepted-mark", "500@1", "--i-accept-data-loss"]);
+    args.extend(["--operator", "oncall"]);
+
+    let leads = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            node.accepted(renewed()).await;
+        }
+    };
+    let out = tokio::select! {
+        out = vtopctl(&args, &audit_log) => out,
+        () = leads => unreachable!("the leader goes on"),
+    };
+    assert_eq!(out.status.code(), Some(1));
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        said.contains(&format!("while this ran: {LEADER} holds epoch 1")),
+        "{said}"
+    );
+
+    stdout(&vtopctl(&args, &audit_log).await);
+    let read = AdminHandler::read_range_lease(
+        node.node.consensus.as_ref(),
+        vtop_meta::transport::AdminReadRangeLeaseRequest {
+            topic_uuid: TOPIC,
+            range_uuid: RANGE,
+        },
+    );
+    let generation = read.await.unwrap().range_generation;
+    let acquired = node
+        .apply(MetadataCommand::AcquireRangeLease {
+            env: env(),
+            topic_uuid: TOPIC,
+            range_uuid: RANGE,
+            holder_node_uuid: FOLLOWER,
+            expected_range_generation: generation,
+            lease_duration_ms: 60_000,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        acquired,
+        MetadataResponse::LeaseGranted { fencing_epoch: 2 }
+    );
+    node.accepted(MetadataCommand::ReportPromotionOutcome {
+        env: env(),
+        topic_uuid: TOPIC,
+        range_uuid: RANGE,
+        holder_node_uuid: FOLLOWER,
+        fencing_epoch: 2,
+        outcome: PromotionOutcome::Established {
+            boundary_offset: Some(480),
+            sealed_prefix_end: None,
+            quorum: [(FOLLOWER, 480), (LEADER, 0)]
+                .map(|(node_uuid, offset)| QuorumAnswer {
+                    node_uuid,
+                    offset,
+                    lineage: Some(AnswerLineage::Agreed),
+                })
+                .to_vec(),
+            votes: 2,
+            required: 2,
+            attestation: None,
+        },
+    })
+    .await;
+    let report: Value = serde_json::from_str(&stdout(&vtopctl(&args, &audit_log).await)).unwrap();
+    assert_eq!(
+        report,
+        json!({"request_id": id, "used_up_at_epoch": 2, "sent": false})
+    );
 }
 
 /// A metadata node of an older release knows no such read. That is not shown as
@@ -689,5 +851,8 @@ async fn an_older_metadata_node_is_named_as_the_reason() {
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty(), "nothing a script could take for one");
     let said = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(said.contains("upgrade them to v0.14.0 or later"), "{said}");
+    assert!(
+        said.contains("upgrade every metadata node to v0.14.0 or later"),
+        "{said}"
+    );
 }

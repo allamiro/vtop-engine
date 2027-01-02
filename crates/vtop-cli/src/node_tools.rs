@@ -149,23 +149,23 @@ pub enum NodeCommand {
     /// replica has any more (from v0.14.0).
     ///
     /// Without --i-accept-data-loss this changes nothing. It shows up to where
-    /// the range's records were acknowledged, what each replica once confirmed
-    /// and, with --replicas, what each holds now and what --replica lacks. It
-    /// prints the command that accepts exactly that loss.
+    /// the range's records were acknowledged, what each replica once confirmed,
+    /// what those in --replicas hold now and what --replica lacks. It prints the
+    /// command that accepts exactly that loss.
     ///
     /// A replica that lacks records a majority confirmed never leads, also not
     /// under `promote-unproven` (the refusal `below_published`). So bring back a
-    /// replica that holds them first: nothing is lost then. If their disks are
-    /// gone for good, copy every replica's data directory aside, delete no file,
-    /// and accept the loss for the replica that lacks the fewest. At its next
-    /// promotion it leads with what it has, and the range begins again from
-    /// there. The others follow it. They discard records that it does not have,
-    /// but none that they know to be acknowledged: a replica with such records
-    /// does not follow, and has to be rebuilt from the new leader
-    /// (`vtopctl node repair --seal-tail`).
+    /// replica that holds them first. If their disks are gone for good, copy every
+    /// replica's data directory aside, delete no file, and accept the loss for the
+    /// replica that lacks the fewest. At its next promotion it leads with what it
+    /// has, and the range begins again from there. For that, a majority of the
+    /// replicas has to answer and end no higher than it. The others follow it. They
+    /// discard records that it does not have, but none that they know to be
+    /// acknowledged: a replica with such records does not follow, and has to be
+    /// rebuilt from the new leader (`vtopctl node repair --seal-tail`).
     ///
-    /// No command is printed, and no loss is accepted, while the range is led
-    /// or a replica in --replicas holds the mark.
+    /// No command is printed, and no loss is accepted, without --replicas, while
+    /// the range is led, or while a replica in --replicas holds the mark.
     ///
     /// The loss is accepted for the mark in --accepted-mark only. Metadata
     /// refuses it if more was confirmed since. Needs metadata feature level 12.

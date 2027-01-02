@@ -97,12 +97,77 @@ fn what_is_lost_is_shown_before_it_can_be_accepted() {
         assert_eq!(json["loss_accepted"], false);
         assert_eq!(json["published_boundary"], 450);
     }
-    // Nobody was asked.
-    let mut alone = shown(3, Vec::new());
-    alone.holds = None;
-    let text = alone.lines("THE COMMAND").join("\n");
-    assert!(text.contains("did not say what it holds"), "{text}");
-    assert!(text.contains("To accept the loss: THE COMMAND"), "{text}");
+}
+
+/// Nobody gives records up without having asked the replicas for them. One that was asked
+/// and did not answer, or is not in the file, does not stand in the way: its disk may be
+/// the one that is gone. It is named, and so is one that keeps the named replica waiting.
+#[test]
+fn who_may_hold_the_records_is_said_before_the_loss_is_accepted() {
+    let mut nobody = shown(3, Vec::new());
+    nobody.holds = None;
+    let text = nobody.lines("THE COMMAND").join("\n");
+    assert!(
+        text.contains("nobody asked the replicas what they hold"),
+        "{text}"
+    );
+    assert!(text.contains("--replicas"), "{text}");
+    assert!(!text.contains("THE COMMAND"), "{text}");
+    assert!(nobody.json()["accepted_mark_to_pass"].is_null());
+
+    let (silent, absent) = (Uuid::from_u128(3), Uuid::from_u128(4));
+    let short = |end| Ok((end, vec![start(1, 0), start(3, 300)]));
+    let holds = vec![
+        (ME, short(420)),
+        (OTHER, short(440)),
+        (silent, Err("refused".to_owned())),
+    ];
+    let mut shown = shown(3, holds);
+    let record = shown.recorded.positions.as_mut().unwrap();
+    let confirmed = record.mark;
+    record.positions = [ME, OTHER, silent, absent]
+        .map(|node_uuid| vtop_meta::RecordedPosition {
+            node_uuid,
+            confirmed,
+        })
+        .to_vec();
+    let text = shown.lines("THE COMMAND").join("\n");
+    for part in [
+        &format!("{silent} did not say what it holds: it may hold the records"),
+        &format!("{absent} is not in the --replicas file: it may hold the records"),
+        &format!("{OTHER} ends at offset 440, above {ME}. While it answers, {ME} leads only if"),
+        "To accept the loss: THE COMMAND",
+    ] {
+        assert!(text.contains(part), "{part:?} is not in: {text}");
+    }
+    assert_eq!(
+        shown.json()["may_hold_the_records"],
+        serde_json::json!([silent, absent])
+    );
+}
+
+/// A replica that reaches the mark and may have other records below it, or another name
+/// for the one before it, leads under a plain attestation. So no loss has to be accepted
+/// for it, and its line says so. One that is known to lack the record is none of them.
+#[test]
+fn a_replica_that_may_have_the_records_needs_no_accepted_loss() {
+    let enough = "`vtopctl node promote-unproven` is enough for it. That accepts no loss up to \
+                  offset 500";
+    for (epoch, published, is_enough) in [
+        (1, vec![(2, 450)], true),
+        // The mark is an offset only, and a promotion was not followed.
+        (0, vec![(4, 450)], true),
+        (3, vec![(2, 450)], false),
+    ] {
+        let holds = vec![
+            (ME, Ok((420, vec![start(1, 0)]))),
+            (OTHER, Ok((500, vec![start(1, 0), start(2, 300)]))),
+        ];
+        let mut shown = shown(epoch, holds);
+        shown.published = published;
+        let text = shown.lines("THE COMMAND").join("\n");
+        assert_eq!(text.contains(enough), is_enough, "{epoch}: {text}");
+    }
 }
 
 /// A log can have parted from the acknowledged one before it ends. Node 1 led epoch 2
@@ -209,6 +274,8 @@ fn no_loss_is_offered_while_a_replica_holds_the_mark() {
         "{why}"
     );
     assert!(why.contains("vtopctl node promote-unproven"), "{why}");
+    // Its offset does not show that nothing is lost.
+    assert!(!why.contains("is lost"), "{why}");
 }
 
 /// A range that is led loses nothing, and the acceptance would be left for a later
@@ -219,6 +286,12 @@ fn no_loss_is_offered_while_somebody_leads() {
     let short = || Ok((420, vec![start(1, 0), start(3, 300)]));
     for (is_live, was_promoted, said, is_withheld) in [
         (true, true, "holds the lease of epoch 7, and leads", true),
+        (
+            true,
+            true,
+            "leads the range at epoch 7, so there is no loss to accept",
+            true,
+        ),
         (
             true,
             false,
@@ -237,15 +310,24 @@ fn no_loss_is_offered_while_somebody_leads() {
             lease: AdminLeaseView {
                 holder_node_uuid: OTHER,
                 fencing_epoch: 7,
-                expires_at_ms: Some(1),
+                expires_at_ms: Some(1_750_000_000_000),
             },
             is_live,
+            read_at_ms: 1_749_999_990_500,
             was_promoted,
         });
         let text = shown.lines("THE COMMAND").join("\n");
         assert!(text.contains(&format!("{OTHER} {said}")), "{text}");
         assert_eq!(!text.contains("THE COMMAND"), is_withheld, "{text}");
         assert_eq!(shown.json()["lease"]["live"], is_live);
+        let until = "Its lease runs until 2025-06-15T15:06:40Z, 10 s from now by the clock of \
+                     this machine. If that node is gone, run this again after that";
+        assert_eq!(text.contains(until), is_withheld, "{text}");
+
+        shown.holder.as_mut().unwrap().lease.expires_at_ms = None;
+        let text = shown.lines("THE COMMAND").join("\n");
+        let release = "Its lease has no end. If that node is gone, release the lease first";
+        assert_eq!(text.contains(release), is_withheld, "{text}");
     }
 }
 

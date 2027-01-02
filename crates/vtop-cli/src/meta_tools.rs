@@ -2470,8 +2470,8 @@ fn cluster_versions_unreadable(error: &vtop_meta::TransportError) -> String {
 pub(crate) fn replica_positions_unreadable(error: &vtop_meta::TransportError) -> String {
     if vtop_meta::transport::predates_replica_positions_read(error) {
         format!(
-            "every metadata node is of a release that has no replica positions: upgrade them to \
-             v0.14.0 or later ({error})"
+            "metadata is led by a node of a release that has no replica positions: upgrade every \
+             metadata node to v0.14.0 or later ({error})"
         )
     } else {
         format!("the range's replica positions could not be read: {error}")
@@ -2585,6 +2585,20 @@ pub(crate) async fn propose_and_print_noting(
     json: bool,
     before: Vec<(&'static str, serde_json::Value)>,
 ) -> Result<(), String> {
+    propose_and_print_checked(config_path, command, json, before, async { Ok(()) }).await
+}
+
+/// The same, with a `check` of what metadata has after it took the command. It answers a
+/// request id that it knows as the first time, so for an id that was used before the
+/// answer alone does not say that it is about this command. What `check` finds wrong is
+/// the outcome then, in the audit record as well.
+pub(crate) async fn propose_and_print_checked(
+    config_path: &Path,
+    command: MetadataCommand,
+    json: bool,
+    before: Vec<(&'static str, serde_json::Value)>,
+    check: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String> {
     let record = crate::audit::client_record(&command, vtop_observe::audit::Outcome::Success);
     let sent = async {
         let client = open_client(config_path).map_err(|not_sent| (false, not_sent))?;
@@ -2593,6 +2607,11 @@ pub(crate) async fn propose_and_print_noting(
         response.map_err(|error| (is_refusal(&error), error.to_string()))
     }
     .await;
+    let is_taken = |answer: &MetadataResponse| !matches!(answer, MetadataResponse::Rejected(_));
+    let checked = match &sent {
+        Ok(answer) if is_taken(&answer.response) => check.await,
+        _ => Ok(()),
+    };
     if let Some(mut event) = record {
         for (name, value) in before {
             event = event.before(name, value);
@@ -2603,7 +2622,13 @@ pub(crate) async fn propose_and_print_noting(
                     .with_outcome(vtop_observe::audit::Outcome::Failure)
                     .log_index(response.log_id.index)
                     .reason(format!("rejected by the state machine: {error}")),
-                _ => event.log_index(response.log_id.index),
+                _ => match &checked {
+                    Ok(()) => event.log_index(response.log_id.index),
+                    Err(wrong) => event
+                        .with_outcome(vtop_observe::audit::Outcome::Failure)
+                        .log_index(response.log_id.index)
+                        .reason(wrong),
+                },
             },
             Err((true, reason)) => event
                 .with_outcome(vtop_observe::audit::Outcome::Refused)
@@ -2616,12 +2641,15 @@ pub(crate) async fn propose_and_print_noting(
     }
     let response = sent.map_err(|(_, message)| message)?;
     if json {
+        let mut answer = propose_json(&response.log_id, &response.response);
+        if let Err(wrong) = &checked {
+            answer["not_confirmed"] = serde_json::json!(wrong);
+        }
         println!(
             "{}",
-            crate::report::pretty(&propose_json(&response.log_id, &response.response))
-                .map_err(|error| error.to_string())?
+            crate::report::pretty(&answer).map_err(|error| error.to_string())?
         );
-    } else {
+    } else if checked.is_ok() {
         println!(
             "committed term={} index={}",
             response.log_id.term, response.log_id.index
@@ -2631,7 +2659,7 @@ pub(crate) async fn propose_and_print_noting(
     if matches!(response.response, MetadataResponse::Rejected(_)) {
         return Err("metadata command was rejected".to_owned());
     }
-    Ok(())
+    checked
 }
 
 /// Whether the endpoint refused the request by its authorization policy:
