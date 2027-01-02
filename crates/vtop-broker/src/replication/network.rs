@@ -10,6 +10,9 @@ use super::{FollowerLink, InProcessFollower, ReplicaQuorumResult, ReplicaSet};
 use crate::fencing_epochs::EpochStart;
 use crate::inherited::FencedHistory;
 use crate::memory_budget::{FollowerBudget, FollowerReservation, MemoryBudgetPool};
+use crate::missing_records::{
+    has_records_of_another_history, MissingRecords, AN_EMPTY_LOG, GIVES_WAY_FOR,
+};
 use crate::BrokerResult;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -190,6 +193,24 @@ pub trait LeaderLineage: Send + Sync {
         let _ = (from, max_bytes);
         CatchUpRead::Unavailable("this leader cannot read its log to compare it".to_owned())
     }
+
+    /// The replica `holder`, as it answered the session fence, holds records past
+    /// the end of this leader's log, and those below `acknowledged` were
+    /// acknowledged. The leader stops if that one can take over
+    /// ([`crate::missing_records`]), and says what it did. `same_through` is where
+    /// the last records of this log end that the holder was found to hold too, if it
+    /// was asked. Returns whether it has to be: only then this is not decided.
+    ///
+    /// Waits for the locks of an append; the driver calls it off the runtime.
+    fn lacks_acknowledged_records(
+        &self,
+        holder: &FencedHistory,
+        acknowledged: u64,
+        same_through: Option<u64>,
+    ) -> bool {
+        let _ = (holder, acknowledged, same_through);
+        false
+    }
 }
 
 /// What a leader's log holds for a follower behind it (#881). See
@@ -223,6 +244,11 @@ const CATCH_UP_MAX_BYTES: usize = 1024 * 1024;
 /// The most one record read alone may take: what one replica frame carries,
 /// less room for the frame around it.
 const CATCH_UP_MAX_SINGLE_RECORD_BYTES: usize = DEFAULT_MAX_FRAME_BYTES as usize - 64 * 1024;
+
+/// Why a leader without acknowledged records goes on that wrote others in their place.
+const BOTH_SIDES_HAVE_RECORDS: &str =
+    "its log has records of its own where the missing ones were, or no history that rules it \
+     out. The other replica could then not lead the range, and nobody would";
 
 impl LeaderLineage for crate::LocalBroker {
     fn leader_lineage(&self) -> Option<LeaderLineageSnapshot> {
@@ -267,6 +293,91 @@ impl LeaderLineage for crate::LocalBroker {
 
     fn read_to_compare(&self, from: u64, max_bytes: usize) -> CatchUpRead {
         self.read_for_a_follower(from, max_bytes, false)
+    }
+
+    fn lacks_acknowledged_records(
+        &self,
+        holder: &FencedHistory,
+        acknowledged: u64,
+        same_through: Option<u64>,
+    ) -> bool {
+        // As in `read_for_a_follower`. Held until this leader has stopped, so no
+        // append can put a record where the missing ones were: with one of its own
+        // there, this node could not follow the replica that holds them.
+        let view = self.meta_fencing_epoch();
+        let meta = view.lock();
+        let epoch = self.held_fencing_epoch();
+        if !meta.lease_active || meta.fencing_epoch != epoch || self.may_acknowledge().is_err() {
+            return false;
+        }
+        let (_, log_end) = self.local_offsets();
+        if log_end >= acknowledged {
+            // It wrote there since. The next session compares those records.
+            return false;
+        }
+        let held_by = holder.node_id;
+        let wrote_there = || {
+            let own = self.written_epoch_starts().unwrap_or_default();
+            has_records_of_another_history(&own, &holder.epoch_starts, log_end)
+                || same_through.is_some_and(|same| same != log_end)
+        };
+        let replicas = self.replicas.as_ref().map(|set| set.replication_factor());
+        let is_empty = log_end == 0 && replicas.is_some_and(|count| count > 2);
+        let goes_on = view
+            .give_way
+            .refusal(epoch, view.terms.lapses(epoch), log_end)
+            .or(is_empty.then_some(AN_EMPTY_LOG))
+            .or_else(|| wrote_there().then_some(BOTH_SIDES_HAVE_RECORDS));
+        if goes_on.is_none() && same_through.is_none() {
+            return true;
+        }
+        if goes_on.is_none() {
+            self.stop_acknowledging();
+            view.give_way.give_way(MissingRecords {
+                held_by,
+                epoch,
+                log_end,
+                acknowledged,
+            });
+        }
+        // Printed with the view free again: a full stderr makes it wait.
+        drop(meta);
+        let range = format!("{}/{}", self.range().topic, self.range().range_id);
+        let found = format!(
+            "range {range}: replica {held_by} holds acknowledged records up to offset \
+             {acknowledged} at least, and the log of this leader ends at offset {log_end}. This \
+             leader is missing acknowledged records: its disk is an older copy or lost what it \
+             had synced, or the disk of a replica that voted for it did"
+        );
+        match goes_on {
+            None => warn_rate_limited(
+                &format!("leader-gives-way:{range}"),
+                &format!(
+                    "{found}. It has stopped serving the range at fencing epoch {epoch}, hands \
+                     the lease back, and does not ask for it again until it has those records, or \
+                     for {} seconds, so that a replica that holds them leads. If {held_by} takes \
+                     over, the others copy the records from it. One that cannot, because \
+                     retention there has removed the first record it needs, has to be rebuilt \
+                     from it: vtop_broker_follower_below_catch_up_horizon on {held_by} is then 1 \
+                     for it, and writes wait for a majority. If {held_by} is down or unreachable, \
+                     bring it back within that time. After it this node may lead without the \
+                     records, and new ones then take their offsets: to prevent that, stop this \
+                     node until the range has a leader",
+                    GIVES_WAY_FOR.as_secs()
+                ),
+            ),
+            Some(why) => warn_rate_limited(
+                &format!("leader-goes-on:{range}:{held_by}"),
+                &format!(
+                    "{found}. It goes on all the same, because {why}. Its new records take the \
+                     offsets of the missing ones, and the replica counts for no majority. Stop \
+                     the producers, keep every replica's directory, and decide which side is to \
+                     stay: see \"When the leader is the one missing records\" in the runbook of \
+                     VtopRangeShortOfReplicas"
+                ),
+            ),
+        };
+        false
     }
 }
 
@@ -2543,7 +2654,9 @@ impl FollowerDriver {
                     release_pending_catch_up(&mut pending, &self.budget);
                     return;
                 }
-                SessionOutcome::Disconnected | SessionOutcome::NotNow => {
+                SessionOutcome::Disconnected
+                | SessionOutcome::NotNow
+                | SessionOutcome::BelowItsLog => {
                     self.channel.connected.store(false, Ordering::SeqCst);
                     let pause = self.pause_before_the_next();
                     // The stop too: a session that is never established does
@@ -3810,18 +3923,14 @@ impl FollowerDriver {
                 CatchUpRead::UpToDate { log_end }
                     if log_end < from.max(comparison.acknowledged) =>
                 {
-                    warn_rate_limited(
-                        "replica-compare",
-                        &format!(
-                            "replica {} at {}: it holds acknowledged records from offset {log_end} \
-                             on, and this leader's log ends there. This leader is missing \
-                             acknowledged records: a replica that holds them has to lead, and \
-                             this one is then rebuilt from it. Until then the replica counts \
-                             for no majority",
-                            self.channel.node_id, self.config.addr
-                        ),
-                    );
-                    return Err(SessionOutcome::Disconnected);
+                    let acknowledged = from.max(comparison.acknowledged);
+                    let told = self
+                        .tell_what_is_missing(stream, next_request_id, fence, acknowledged)
+                        .await;
+                    if !matches!(told, Ok(true)) {
+                        self.say_what_is_missing(acknowledged);
+                    }
+                    return Err(told.err().unwrap_or(SessionOutcome::Disconnected));
                 }
                 CatchUpRead::UpToDate { .. } => break,
                 // Those below were acknowledged before retention took them here,
@@ -3900,21 +4009,175 @@ impl FollowerDriver {
         fence: SessionFence,
         read: impl FnOnce(&dyn LeaderLineage) -> CatchUpRead + Send + 'static,
     ) -> Result<CatchUpRead, SessionOutcome> {
-        let leader = self.lineage.leader.get().and_then(std::sync::Weak::upgrade);
-        let Some(leader) = leader else {
-            return Err(SessionOutcome::Disconnected);
-        };
-        let allowed = self.flow.silence_allowed(0);
-        let read = tokio::task::spawn_blocking(move || read(leader.as_ref()));
-        let read = match timeout(allowed, read).await {
-            Ok(Ok(read)) => read,
-            Ok(Err(_)) => return Err(SessionOutcome::Disconnected),
-            Err(_) => CatchUpRead::Unavailable(format!("its disk did not answer for {allowed:?}")),
-        };
+        let read = self.ask_leader(read).await?.unwrap_or_else(|| {
+            let allowed = self.flow.silence_allowed(0);
+            CatchUpRead::Unavailable(format!("its disk did not answer for {allowed:?}"))
+        });
         if fence.covers(&read) {
             Ok(read)
         } else {
             Err(SessionOutcome::NotNow)
+        }
+    }
+
+    /// This leader lacks records, and has not said so itself: it does not know whether
+    /// to stop, and goes on.
+    fn say_what_is_missing(&self, acknowledged: u64) {
+        warn_rate_limited(
+            &format!("leader-goes-on-unasked:{}", self.channel.node_id),
+            &format!(
+                "replica {} at {}: it holds acknowledged records up to offset {acknowledged} at \
+                 least, and the log of this leader ends before them. This leader is missing \
+                 acknowledged records. It goes on for now, because it could not compare the end \
+                 of its log with that replica's, and only if the two are the same can that \
+                 replica lead in its place. This is tried again. If a line before this one says \
+                 that the replica refused the comparison, that will not change: decide which \
+                 side is to stay, see \"When the leader is the one missing records\" in the \
+                 runbook of VtopRangeShortOfReplicas. Until then the replica counts for no \
+                 majority",
+                self.channel.node_id, self.config.addr
+            ),
+        );
+    }
+
+    /// Tell this leader that the follower holds records it lacks, which were
+    /// acknowledged through `acknowledged`. Returns whether it has decided what to do,
+    /// and then it has said so.
+    ///
+    /// Within one epoch only the records show whether the leader wrote others in
+    /// their place. The follower then refuses to compare them, as it does for any
+    /// record that differs from an acknowledged one, and the leader goes on.
+    async fn tell_what_is_missing(
+        &self,
+        stream: &mut MaybeTls<TcpStream>,
+        next_request_id: &mut u64,
+        fence: SessionFence,
+        acknowledged: u64,
+    ) -> Result<bool, SessionOutcome> {
+        let holder = self
+            .channel
+            .fenced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            // Without a fence nobody knows its history.
+            .unwrap_or(FencedHistory {
+                node_id: self.channel.node_id,
+                fencing_epoch: 0,
+                epoch_starts: Vec::new(),
+                next_offset: 0,
+            });
+        let asked = holder.clone();
+        let ask = move |leader: &dyn LeaderLineage| {
+            leader.lacks_acknowledged_records(&asked, acknowledged, None)
+        };
+        let to_compare = self.ask_leader(ask).await?;
+        if to_compare != Some(true) {
+            return Ok(to_compare.is_some());
+        }
+        let same_through = self
+            .compare_the_end(stream, next_request_id, fence, acknowledged)
+            .await?;
+        let decided = self
+            .ask_leader(move |leader| {
+                leader.lacks_acknowledged_records(&holder, acknowledged, Some(same_through))
+            })
+            .await?;
+        Ok(decided.is_some())
+    }
+
+    /// Have the follower compare the last records of this leader's log, which ends
+    /// below `acknowledged`. Returns where they end.
+    ///
+    /// The last ones are enough: what the leader wrote after it lost records is at
+    /// the end of its log. So its own retention may have taken the first of those, and
+    /// not all of them: with nothing to compare, nobody knows.
+    ///
+    /// The follower's retention may have taken the first of them as well, and it refuses
+    /// those. Nobody here knows where its log begins, so then the very last record
+    /// decides. If that one is gone too, nobody knows either.
+    async fn compare_the_end(
+        &self,
+        stream: &mut MaybeTls<TcpStream>,
+        next_request_id: &mut u64,
+        fence: SessionFence,
+        acknowledged: u64,
+    ) -> Result<u64, SessionOutcome> {
+        let end = |leader: &dyn LeaderLineage| leader.read_to_compare(u64::MAX, CATCH_UP_MAX_BYTES);
+        let CatchUpRead::UpToDate { log_end } = self.read_leader(fence, end).await? else {
+            return Err(SessionOutcome::Disconnected);
+        };
+        let end = log_end.min(acknowledged);
+        if end == 0 {
+            return Ok(0);
+        }
+        let from = end.saturating_sub(CATCH_UP_MAX_RECORDS as u64);
+        match self
+            .compare_from(stream, next_request_id, fence, from, end)
+            .await
+        {
+            Err(SessionOutcome::BelowItsLog) => {
+                self.compare_from(stream, next_request_id, fence, end - 1, end)
+                    .await
+            }
+            compared => compared,
+        }
+    }
+
+    /// Have the follower compare this leader's records from `from`, or from where its
+    /// log begins if that is later, to `end`. Returns where they end.
+    async fn compare_from(
+        &self,
+        stream: &mut MaybeTls<TcpStream>,
+        next_request_id: &mut u64,
+        fence: SessionFence,
+        mut from: u64,
+        end: u64,
+    ) -> Result<u64, SessionOutcome> {
+        let mut is_compared = false;
+        while from < end {
+            let read =
+                move |leader: &dyn LeaderLineage| leader.read_to_compare(from, CATCH_UP_MAX_BYTES);
+            let appends = match self.read_leader(fence, read).await? {
+                CatchUpRead::Appends(appends) => appends_below(appends, end),
+                CatchUpRead::BelowLogStart { log_start } if log_start > from => {
+                    from = log_start;
+                    continue;
+                }
+                _ => return Err(SessionOutcome::Disconnected),
+            };
+            let sent = appends_end(from, &appends);
+            let stream_id = vtop_protocol::REPLICA_COMPARE_STREAM;
+            let same = self
+                .send_from_log(stream, next_request_id, stream_id, appends)
+                .await?;
+            if same != sent || sent <= from {
+                return Err(SessionOutcome::Disconnected);
+            }
+            is_compared = true;
+            from = sent;
+        }
+        if is_compared {
+            Ok(from)
+        } else {
+            Err(SessionOutcome::Disconnected)
+        }
+    }
+
+    /// Ask this leader, off the runtime. `None` if it does not answer in time.
+    async fn ask_leader<T: Send + 'static>(
+        &self,
+        ask: impl FnOnce(&dyn LeaderLineage) -> T + Send + 'static,
+    ) -> Result<Option<T>, SessionOutcome> {
+        let leader = self.lineage.leader.get().and_then(std::sync::Weak::upgrade);
+        let Some(leader) = leader else {
+            return Err(SessionOutcome::Disconnected);
+        };
+        let asked = tokio::task::spawn_blocking(move || ask(leader.as_ref()));
+        match timeout(self.flow.silence_allowed(0), asked).await {
+            Ok(Ok(answer)) => Ok(Some(answer)),
+            Ok(Err(_)) => Err(SessionOutcome::Disconnected),
+            Err(_) => Ok(None),
         }
     }
 
@@ -4062,6 +4325,8 @@ impl FollowerDriver {
                 }
                 Err(if code == ErrorCode::Fenced {
                     SessionOutcome::NotNow
+                } else if message.ends_with(super::BELOW_ITS_LOG) {
+                    SessionOutcome::BelowItsLog
                 } else {
                     SessionOutcome::Disconnected
                 })
@@ -4259,6 +4524,9 @@ enum SessionOutcome {
     /// with `Fenced`, or they were read at an epoch this session is not fenced
     /// at. The stream is in order, so a caller that can wait may keep it.
     NotNow,
+    /// The follower was asked to compare records that its retention has removed. The
+    /// stream is in order.
+    BelowItsLog,
 }
 
 fn can_send(

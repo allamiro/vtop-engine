@@ -91,9 +91,14 @@
 //! were a majority: the lagging one led, and the records the empty one had
 //! acknowledged were written over everywhere. Now an answer of 0 does not
 //! count once the range is known to have acknowledged records: see
-//! [`EmptyReplicas`], for the one exception too. What remains is a replica
-//! that lost its disk and holds SOME records again: one that is being
-//! refilled, or was restored from an old copy, votes with what it holds.
+//! [`EmptyReplicas`], for the one exception too.
+//!
+//! **Closed in part (#727): nor does one that holds some of its records
+//! again.** A replica whose disk was put back from an older copy, or whose
+//! repair stopped short, does not count while it holds less than it held at the
+//! last promotion it answered, up to the boundary of that one: see
+//! [`crate::confirmed`]. What remains is one that holds as much as that: it votes
+//! with what it holds, whatever more it acknowledged.
 //!
 //! **Closed (#641): a replica absent from the election is fenced when it
 //! returns.** An election fences only the replicas it reaches, so a deposed
@@ -172,6 +177,7 @@
 //! gap above, and no watermark arithmetic can paper over it — it needs
 //! KIP-101-style truncation, tracked with the rest of the recovery arc.
 
+use crate::confirmed::Behind;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 use vtop_broker::fencing_epochs::{compare_lineages, EpochStart, Lineage};
@@ -452,7 +458,29 @@ pub fn set_aside_empty(
     candidate: Uuid,
     rule: &EmptyReplicas,
 ) -> Vec<Uuid> {
-    let answers: Vec<HeldBy> = probes
+    let left_out = rule.left_out(candidate, &held_by(probes));
+    make_unknown(probes, &left_out);
+    left_out
+}
+
+/// The same for the replicas that hold less than they once confirmed (#727), in
+/// a set of `replicas`: see [`crate::confirmed::left_out`]. Before
+/// [`set_aside_empty`], because one of them must not vouch for an empty replica
+/// either.
+pub(crate) fn set_aside_behind(
+    probes: &mut [ReplicaProbe],
+    replicas: usize,
+    candidate: Uuid,
+    behind: &[Behind],
+) -> Vec<Uuid> {
+    let left_out = crate::confirmed::left_out(behind, replicas, candidate, &held_by(probes));
+    make_unknown(probes, &left_out);
+    left_out
+}
+
+/// What the replicas that answered hold.
+pub(crate) fn held_by(probes: &[ReplicaProbe]) -> Vec<HeldBy> {
+    probes
         .iter()
         .filter_map(|probe| {
             Some(HeldBy {
@@ -461,14 +489,15 @@ pub fn set_aside_empty(
                 is_provable: probe.lineage.is_provable(),
             })
         })
-        .collect();
-    let left_out = rule.left_out(candidate, &answers);
-    for probe in probes.iter_mut() {
-        if left_out.contains(&probe.node_id) {
+        .collect()
+}
+
+fn make_unknown(probes: &mut [ReplicaProbe], nodes: &[Uuid]) {
+    for probe in probes {
+        if nodes.contains(&probe.node_id) {
             probe.lineage = AnswerLineage::Unknown;
         }
     }
-    left_out
 }
 
 /// What the range's transition chain says about its recorded replica set, for
@@ -1147,6 +1176,112 @@ mod tests {
             }
             let (_, lost, _) = search(size, old, &EmptyReplicas::OneCounted);
             assert!(lost > 0, "{size}: the list is not needed");
+        }
+    }
+
+    /// The same with replicas whose disk was put back from an older copy, for
+    /// every set of 2 to 5. Each holds 0 to 3 records, or holds 1 and confirmed 2,
+    /// which makes it one that lost some, perhaps the third as well. A record was
+    /// acknowledged by a majority, an empty replica or one that lost some may have
+    /// been among them, and some disk still has it. Nobody is promoted without it.
+    ///
+    /// The search finds the loss if the answers of those that lost some count.
+    #[test]
+    fn no_candidate_leads_beside_a_replica_that_lost_some_of_its_records() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Disk {
+            Holds(u64),
+            LostSome,
+        }
+        const DISKS: [Disk; 5] = [
+            Disk::Holds(0),
+            Disk::Holds(1),
+            Disk::Holds(2),
+            Disk::Holds(3),
+            Disk::LostSome,
+        ];
+        const CONFIRMED: u64 = 2;
+        let held = |disk: Disk| match disk {
+            Disk::Holds(held) => held,
+            Disk::LostSome => 1,
+        };
+        struct Found {
+            /// Elections won.
+            won: usize,
+            /// Those won without the record.
+            lost: usize,
+        }
+        let search = |size: usize, empties: &EmptyReplicas, is_judged: bool| {
+            let mut found = Found { won: 0, lost: 0 };
+            for combination in 0..DISKS.len().pow(size as u32) {
+                let disks: Vec<Disk> = (0..size)
+                    .map(|node| DISKS[combination / DISKS.len().pow(node as u32) % DISKS.len()])
+                    .collect();
+                // A position is never above a boundary that was published.
+                let confirmed = if disks.contains(&Disk::LostSome) {
+                    CONFIRMED
+                } else {
+                    1
+                };
+                for record in 1..=3 {
+                    let may_have_held = disks.iter().filter(|disk| {
+                        matches!(disk, Disk::Holds(0) | Disk::LostSome) || held(**disk) >= record
+                    });
+                    let is_gone = disks.iter().all(|disk| held(*disk) < record);
+                    if is_gone || may_have_held.count() < majority(size) {
+                        continue;
+                    }
+                    for answering in 0..1_usize << size {
+                        let answers = |node: &usize| answering >> node & 1 == 1;
+                        for candidate in (0..size).filter(answers) {
+                            let id = Uuid::from_u128(candidate as u128);
+                            let mut probes: Vec<ReplicaProbe> = (0..size)
+                                .map(|node| {
+                                    probe(node as u128, answers(&node).then(|| held(disks[node])))
+                                })
+                                .collect();
+                            let behind: Vec<Behind> = (0..size)
+                                .filter(|node| disks[*node] == Disk::LostSome && is_judged)
+                                .filter(|node| answers(node) && *node != candidate)
+                                .map(|node| Behind {
+                                    node: Uuid::from_u128(node as u128),
+                                    holds: 1,
+                                    confirmed: CONFIRMED,
+                                    epoch: 1,
+                                })
+                                .collect();
+                            set_aside_behind(&mut probes, size, id, &behind);
+                            set_aside_empty(&mut probes, id, empties);
+                            if leads(&establish(&probes, size, id, Some(confirmed))) {
+                                found.won += 1;
+                                found.lost += usize::from(held(disks[candidate]) < record);
+                            }
+                        }
+                    }
+                }
+            }
+            found
+        };
+        for size in 2..=5 {
+            let mut rules = vec![EmptyReplicas::NotCounted];
+            if size % 2 == 0 {
+                rules.push(EmptyReplicas::OneCounted);
+            }
+            for empties in rules {
+                let Found { won, lost } = search(size, &empties, true);
+                assert!(
+                    won > 0 && lost == 0,
+                    "{size}, {empties:?}: {lost} of {won} won without the record"
+                );
+                // In a pair both acknowledge every record, so the one that kept its
+                // disk has them all.
+                let Found { lost, .. } = search(size, &empties, false);
+                assert_eq!(
+                    lost > 0,
+                    size > 2,
+                    "{size}, {empties:?}: the search finds the loss it is for"
+                );
+            }
         }
     }
 

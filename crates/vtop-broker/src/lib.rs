@@ -41,6 +41,7 @@ pub mod kept_dispute;
 pub mod lease_term;
 pub mod log_health;
 pub mod memory_budget;
+pub mod missing_records;
 pub mod produce_phases;
 pub mod replication;
 pub mod retention_stats;
@@ -1176,6 +1177,9 @@ pub struct MetaFencingEpoch {
     /// follower goes by its leader's epoch and never asks. Outside the mutex,
     /// so that a renewal does not wait for an append.
     terms: LeaseTerms,
+    /// Whether this node found itself without acknowledged records while it led,
+    /// and leaves the range to a replica that holds them.
+    give_way: missing_records::GiveWay,
 }
 
 /// See [`MetaFencingEpoch::writes_refused_view_inactive`].
@@ -1238,6 +1242,7 @@ impl MetaFencingEpoch {
             refused_not_holder: Arc::default(),
             refused_inactive: Arc::default(),
             terms: LeaseTerms::of_the_config(),
+            give_way: Default::default(),
         }
     }
 
@@ -1267,6 +1272,7 @@ impl MetaFencingEpoch {
             refused_not_holder: Arc::default(),
             refused_inactive: Arc::default(),
             terms: LeaseTerms::of_a_lease(),
+            give_way: Default::default(),
         }
     }
 
@@ -1287,6 +1293,37 @@ impl MetaFencingEpoch {
     /// only, and beside the epoch and the lease bit, not in their place.
     pub fn standing(&self, epoch: u64) -> LeaseStanding {
         self.terms.standing(epoch)
+    }
+
+    /// An operator named `node` as the leader of the range, or granted it the lease.
+    /// This node votes for it also while it waits for a replica with the acknowledged
+    /// records it lacks ([`missing_records`]). `None` once that no longer holds.
+    pub fn an_operator_chose(&self, node: Option<Uuid>) {
+        self.give_way.an_operator_chose(node);
+    }
+
+    /// The node of the last [`Self::an_operator_chose`], while this one waits.
+    pub fn operators_choice(&self) -> Option<Uuid> {
+        self.give_way.operators_choice()
+    }
+
+    /// An operator named this node as the leader although records may be missing, and
+    /// it leads at `epoch`. It goes on when a replica that holds them comes back.
+    pub fn loss_was_accepted(&self, epoch: u64) {
+        self.give_way.loss_was_accepted(epoch);
+    }
+
+    /// The role of this node follows the lease, so another node can lead in its
+    /// place. Without this a leader that lacks acknowledged records goes on and
+    /// says so ([`missing_records`]).
+    pub fn another_node_can_lead(&self) {
+        self.give_way.another_node_can_lead();
+    }
+
+    /// Returns when a leader over this view stopped because it lacks acknowledged
+    /// records. Its lease has to go back.
+    pub async fn gave_way(&self) {
+        self.give_way.gave_way().await;
     }
 
     /// How many requests a leader refused because its lease was not renewed in
@@ -2306,6 +2343,7 @@ impl LocalBroker {
     /// this replica made under an attestation naming it. Nothing here can
     /// check that; written earlier, the seed is lineage nobody authorized.
     pub fn adopt_attested_history(&self, epoch: u64) -> BrokerResult<bool> {
+        self.meta_fencing_epoch.give_way.loss_was_accepted(epoch);
         let _meta = self.meta_fencing_epoch.lock();
         let (_, next_offset) = self.local_offsets();
         crate::fencing_epochs::FencingEpochJournal::seed_attested_history_in(
@@ -2465,6 +2503,12 @@ impl LocalBroker {
             let (_, next_offset) = self.local_offsets();
             let _ = self.history_ready(next_offset);
         }
+        self.written_epoch_starts()
+    }
+
+    /// [`Self::epoch_starts_if_written`] for a caller that holds the lease view: it
+    /// does not try again what the disk refused.
+    pub(crate) fn written_epoch_starts(&self) -> Option<Vec<crate::fencing_epochs::EpochStart>> {
         // Flag read UNDER the lock. Checked before it, a record that fails
         // while this call is waiting would let a now-broken history be
         // returned as authoritative — the partial vector this API exists to
@@ -2815,6 +2859,18 @@ impl LocalBroker {
             SegmentFormat::V1 => (storage_producer_id(producer_id, producer_epoch), 0),
             SegmentFormat::V2 => (producer_id, producer_epoch),
         }
+    }
+
+    /// The acknowledged records this broker found itself without when it led, and how
+    /// much longer its node leaves the range to a replica that holds them
+    /// ([`missing_records`]). It stays the view of the node until a follower takes its
+    /// place, and a slow disk can hold that up for longer than the node stands aside.
+    pub fn waits_for_missing_records(&self) -> Option<(missing_records::MissingRecords, Duration)> {
+        let give_way = &self.meta_fencing_epoch.give_way;
+        if !give_way.may_wait() {
+            return None;
+        }
+        give_way.waits(self.local_offsets().1)
     }
 
     pub fn local_offsets(&self) -> (u64, u64) {

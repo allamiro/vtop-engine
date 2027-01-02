@@ -196,6 +196,15 @@ impl LeaseTerms {
         }
     }
 
+    /// Whether the lease of `epoch` runs out if nobody renews it.
+    pub(crate) fn lapses(&self, epoch: u64) -> bool {
+        let told = *self.told.lock().unwrap_or_else(PoisonError::into_inner);
+        match told.filter(|(known, _)| *known == epoch) {
+            Some((_, term)) => term != LeaseTerm::NeverLapses,
+            None => self.untold != LeaseStanding::InTime,
+        }
+    }
+
     pub(crate) fn count_refused(&self) {
         self.refused.fetch_add(1, Ordering::Relaxed);
     }
@@ -290,6 +299,7 @@ mod tests {
         leased.tell(4, LeaseTerm::Until(LeaseExpiry::of_request(start, LEASE)));
         assert_eq!(leased.standing(4), LeaseStanding::InTime);
         assert_eq!(leased.standing(5), LeaseStanding::NotKnownYet);
+        assert!(leased.lapses(4));
         // An older one that comes late changes nothing.
         leased.tell(3, LeaseTerm::NeverLapses);
         assert_eq!(leased.standing(3), LeaseStanding::NotKnownYet);
@@ -297,10 +307,12 @@ mod tests {
         assert_eq!(leased.standing(4), LeaseStanding::Paused);
         leased.tell(5, LeaseTerm::NeverLapses);
         assert_eq!(leased.standing(5), LeaseStanding::InTime);
+        assert!(!leased.lapses(5));
         assert_eq!(leased.standing(4), LeaseStanding::NotKnownYet);
 
         let (config, _) = terms(LeaseTerms::of_the_config(), start);
         assert_eq!(config.standing(1), LeaseStanding::InTime);
+        assert!(!config.lapses(1));
     }
 
     #[test]
