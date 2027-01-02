@@ -192,7 +192,7 @@ jobs:
           name: cargo
       - name: The new tests fail
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           git checkout v0.13.3 -- crates/vtop-meta/src/raft/store.rs
           mode=()
           [ "${{ matrix.build }}" = debug ] || mode=(--release)
