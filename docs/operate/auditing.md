@@ -22,6 +22,7 @@ the command's output cannot be written, for example to a full disk.
 | `cluster.enable_features` | `vtopctl meta enable-features`; the admin endpoint; every replica | As above, with the level it was raised from (`before.level`, when the cluster answered) and to. |
 | `cluster.create_topic` | `vtopctl meta create-topic`; the admin endpoint; every replica | As above. |
 | `cluster.propose` | any other audited `vtopctl meta` or `vtopctl tier` command; the admin endpoint; every replica | `params.command` names the command (`SetNodeState`, `ProposeRebalance`, `CommitTierEvidence`, ...). |
+| `cluster.backup` | `vtopctl meta backup`; the admin endpoint of the node that leads | `success` with the node, the file, its size, and the log index and term of the state (`params.state_index`, `params.state_term`); `failure`; or, at the endpoint, `refused` with the reason (no operator, no `backup_dir`, the directory is full, no majority). It changes no state of the cluster, so no replica has an applied record. Releases before v0.14.0 show this action as unknown. `vtopctl meta backup verify` only reads, and writes no record. |
 | `promotion.attest` | `vtopctl node promote-unproven` (#636); the admin endpoint; every replica | Including a refusal before anything was sent (no `--i-accept-data-loss`). |
 | `meta.raise_term` | `vtopctl meta raise-term --term` | `success` with the vote before and after, `failure`, or `refused` with the reason. A run that had nothing to do is a `success` with the same vote before and after. `params.state_id` is the state id that `vtopctl meta compare-voters` gave for the node. Without `--term` the command only reads, and writes no record. `vtopctl meta compare-voters` writes none either. |
 | `node.repair` | `vtopctl node repair` (`params.side: client`); the leader serving the transfer (`params.side: serving`) | The client's outcome: `success` when the copy is done, with `after.next_offset` and `after.remaining_gap`, the records the replica still has to catch up (above 0, the exit status is 1; `null` when the leader's offset could not be read, and it is 2); and `failure` when the repair stopped before that. `params.checked_against_metadata` says what came of the check against metadata: `not_requested` (no `--meta-config`), `not_answered` (metadata did not answer the last check, or the repair stopped before it could ask, for example over a config file it could not read), `refused` (metadata contradicts the source), `source_only` (the source was the recorded leader before the copy, and the repair stopped before the second check), or `passed` (both checks). The leader's grant or refusal of the listing that starts a transfer, its refusal of any chunk, and the outcome of a `seal_tail`. |
@@ -556,6 +557,11 @@ worth a look only when no node was added or replaced.
   Each entry in the response carries the bytes the snapshot stores for it,
   each with its own length, so an entry a newer release writes is skipped
   and named, not misread. No Raft entry or snapshot changes.
+* A backup of the metadata is two new admin frames, kind 36 (request) and 37
+  (response). An older metadata node refuses kind 36 as an unknown kind and
+  writes nothing; `vtopctl` asks the other members, and if all of them are older
+  says that the tier has to be upgraded. No Raft entry, snapshot or feature level
+  is involved.
 * The membership intent (#706) is feature level 10: a new subject of the
   kind-40 entry (tag 2), a new outcome of the tail entry (3, recorded) and a
   new admin-record parameter (`intent_log_index`). Nothing is written until

@@ -53,6 +53,7 @@ fn action(action: AuditAction) -> Action {
         AuditAction::ClusterCreateTopic => Action::ClusterCreateTopic,
         AuditAction::ClusterPropose => Action::ClusterPropose,
         AuditAction::PromotionAttest => Action::PromotionAttest,
+        AuditAction::ClusterBackup => Action::ClusterBackup,
         AuditAction::AuditGap => Action::AuditGap,
     }
 }
@@ -430,6 +431,16 @@ mod tests {
                     ("retain_removed_as_learners", "false".to_owned()),
                     ("node_id", "4".to_owned()),
                     ("intent_log_index", "56".to_owned()),
+                ],
+            ),
+            (
+                AuditAction::ClusterBackup,
+                vec![
+                    ("node_id", "2".to_owned()),
+                    ("file", "/b/x.vmsnap".to_owned()),
+                    ("state_index", "56".to_owned()),
+                    ("state_term", "3".to_owned()),
+                    ("bytes", "900".to_owned()),
                 ],
             ),
         ] {

@@ -127,6 +127,15 @@ pub const KIND_ADMIN_CLUSTER_CHANGE_REQ: u16 = 33;
 pub const KIND_ADMIN_READ_AUDIT_TAIL_REQ: u16 = 34;
 pub const KIND_ADMIN_READ_AUDIT_TAIL_RESP: u16 = 35;
 
+// Write a backup of the state on the node that leads (`vtopctl meta backup`).
+// The request names no path: where the file goes is for the node's own
+// configuration to say. Operator certificates only.
+pub const KIND_ADMIN_BACKUP_REQ: u16 = 36;
+pub const KIND_ADMIN_BACKUP_RESP: u16 = 37;
+
+/// The longest path in a backup reply: what Linux takes for one.
+pub const MAX_BACKUP_PATH_BYTES: usize = 4096;
+
 /// The most tail entries one audit-tail read returns (#706); the tail is
 /// paged with `after_index`.
 pub const MAX_AUDIT_TAIL_PER_READ: usize = 256;
@@ -1852,6 +1861,87 @@ impl AdminReadAuditTailResponse {
     }
 }
 
+/// Ask the leader to write its state into its backup directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdminBackupRequest {
+    /// Joins the client's audit record and the node's.
+    pub request_id: Uuid,
+}
+
+impl AdminBackupRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        self.request_id.as_bytes().to_vec()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut reader = Reader::new(bytes);
+        let request_id = reader.uuid("backup request id")?;
+        reader.finish()?;
+        Ok(Self { request_id })
+    }
+}
+
+/// The backup that a node wrote, and read back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminBackupResponse {
+    /// The node whose disk the file is on.
+    pub node_id: MetaNodeId,
+    pub path: String,
+    /// The last log entry in the state, and its term.
+    pub last_index: u64,
+    pub last_term: u64,
+    pub feature_level: u32,
+    pub ranges: u32,
+    /// Size and BLAKE3 of the whole file.
+    pub bytes: u64,
+    pub blake3: [u8; 32],
+    /// By the clock of the node.
+    pub taken_at_ms: i64,
+    /// What the directory holds now, and how many it may hold.
+    pub held: u32,
+    pub unfinished: u32,
+    pub max_files: u32,
+}
+
+impl AdminBackupResponse {
+    pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        let mut out = Vec::with_capacity(96 + self.path.len());
+        put_u64(&mut out, self.node_id.0);
+        put_bounded_str(&mut out, &self.path, MAX_BACKUP_PATH_BYTES, "backup path")?;
+        put_u64(&mut out, self.last_index);
+        put_u64(&mut out, self.last_term);
+        put_u32(&mut out, self.feature_level);
+        put_u32(&mut out, self.ranges);
+        put_u64(&mut out, self.bytes);
+        put_bytes32(&mut out, &self.blake3);
+        put_i64(&mut out, self.taken_at_ms);
+        put_u32(&mut out, self.held);
+        put_u32(&mut out, self.unfinished);
+        put_u32(&mut out, self.max_files);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut reader = Reader::new(bytes);
+        let response = Self {
+            node_id: MetaNodeId(reader.u64("backup node id")?),
+            path: reader.bounded_str(MAX_BACKUP_PATH_BYTES, "backup path")?,
+            last_index: reader.u64("backup last index")?,
+            last_term: reader.u64("backup last term")?,
+            feature_level: reader.u32("backup feature level")?,
+            ranges: reader.u32("backup ranges")?,
+            bytes: reader.u64("backup bytes")?,
+            blake3: reader.bytes32("backup digest")?,
+            taken_at_ms: reader.i64("backup time")?,
+            held: reader.u32("backups held")?,
+            unfinished: reader.u32("unfinished backups")?,
+            max_files: reader.u32("backup limit")?,
+        };
+        reader.finish()?;
+        Ok(response)
+    }
+}
+
 /// Which segment to read the placement for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdminReadSegmentPlacementRequest {
@@ -2978,6 +3068,63 @@ mod tests {
         let mut snapshot_entry = Vec::new();
         tail_record().encode_into(&mut snapshot_entry).unwrap();
         assert_eq!(snapshot_entry, unhex(TAIL_ENTRY_HEX));
+    }
+
+    fn sample_backup() -> AdminBackupResponse {
+        AdminBackupResponse {
+            node_id: MetaNodeId(2),
+            path: "/b/x.vmsnap".to_owned(),
+            last_index: 0x0102,
+            last_term: 3,
+            feature_level: 11,
+            ranges: 5,
+            bytes: 0x0304,
+            blake3: [0xab; 32],
+            taken_at_ms: -2,
+            held: 6,
+            unfinished: 1,
+            max_files: 16,
+        }
+    }
+
+    /// Both frames byte for byte: a client and a node of different releases
+    /// read each other's.
+    #[test]
+    fn backup_frames_match_their_golden_bytes() {
+        let request = AdminBackupRequest {
+            request_id: Uuid::from_u128(0x0011_2233_4455_6677_8899_aabb_ccdd_eeff),
+        };
+        let bytes = unhex("00112233445566778899aabbccddeeff");
+        assert_eq!(request.encode(), bytes);
+        assert_eq!(AdminBackupRequest::decode(&bytes).unwrap(), request);
+        for cut in 0..bytes.len() {
+            assert!(AdminBackupRequest::decode(&bytes[..cut]).is_err());
+        }
+        // A path cannot be smuggled in behind it.
+        assert!(AdminBackupRequest::decode(&[&bytes[..], b"/etc"].concat()).is_err());
+
+        let mut bytes = unhex("0000000000000002 000b");
+        bytes.extend(b"/b/x.vmsnap");
+        bytes.extend(unhex(
+            "0000000000000102 0000000000000003 0000000b 00000005 0000000000000304",
+        ));
+        bytes.extend([0xab; 32]);
+        bytes.extend(unhex("fffffffffffffffe 00000006 00000001 00000010"));
+        assert_eq!(sample_backup().encode().unwrap(), bytes);
+        assert_eq!(
+            AdminBackupResponse::decode(&bytes).unwrap(),
+            sample_backup()
+        );
+        for cut in 0..bytes.len() {
+            assert!(AdminBackupResponse::decode(&bytes[..cut]).is_err());
+        }
+        bytes.push(0);
+        assert!(AdminBackupResponse::decode(&bytes).is_err());
+        let too_long = AdminBackupResponse {
+            path: "x".repeat(MAX_BACKUP_PATH_BYTES + 1),
+            ..sample_backup()
+        };
+        assert!(too_long.encode().is_err());
     }
 
     /// #706: an entry a newer release shaped (here a subject tag this build
@@ -4195,6 +4342,14 @@ mod tests {
                 .encode()
                 .unwrap(),
             ),
+            (
+                KIND_ADMIN_BACKUP_REQ,
+                AdminBackupRequest {
+                    request_id: Uuid::from_u128(0x36),
+                }
+                .encode(),
+            ),
+            (KIND_ADMIN_BACKUP_RESP, sample_backup().encode().unwrap()),
         ];
         let bare = [
             KIND_ADMIN_PROPOSE_RESP,
@@ -4322,12 +4477,14 @@ mod tests {
                 KIND_ADMIN_READ_AUDIT_TAIL_RESP => {
                     AdminReadAuditTailResponse::decode(payload).map(drop)
                 }
+                KIND_ADMIN_BACKUP_REQ => AdminBackupRequest::decode(payload).map(drop),
+                KIND_ADMIN_BACKUP_RESP => AdminBackupResponse::decode(payload).map(drop),
                 other => panic!("{name}: kind {other} has no payload check here"),
             };
             decoded.unwrap_or_else(|error| panic!("{name}: {error}"));
         }
-        // The closed list of kinds: 1-6 (peer) and 10-35 (admin).
-        let expected: std::collections::BTreeSet<u16> = (1..=6).chain(10..=35).collect();
+        // The closed list of kinds: 1-6 (peer) and 10-37 (admin).
+        let expected: std::collections::BTreeSet<u16> = (1..=6).chain(10..=37).collect();
         assert_eq!(
             kinds, expected,
             "a VTPM kind has no seed; run write_fuzz_seeds"

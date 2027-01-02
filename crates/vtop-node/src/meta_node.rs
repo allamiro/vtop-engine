@@ -148,6 +148,7 @@ pub(crate) async fn serve_on(
     )?;
     crate::config::check_connection_cap("max_peer_connections", config.max_peer_connections)?;
     crate::config::check_connection_cap("max_admin_connections", config.max_admin_connections)?;
+    let backups = crate::backup_dir::judge(&config).await?;
     let node = start_meta_node(
         env,
         &config.data_dir,
@@ -181,6 +182,9 @@ pub(crate) async fn serve_on(
         node.consensus
             .set_transition_mac_key(parse_mac_key(value.trim())?);
         tracing::info!("leadership-transition statements are signed (key from {name})");
+    }
+    if let Some(backups) = backups {
+        backups.hand_to(&node.consensus);
     }
 
     let peer_listener = TcpListener::bind(&config.peer_listen)

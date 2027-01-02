@@ -37,6 +37,7 @@ it sets to be read again is archived by the next `vtopctl run` or `process-once`
 | **The ledger** | Each batch's state, and the cursor recovery resumes from. The coverage audit and the scrub read it. | SQLite: the online backup, while the engine runs ([below](#sqlite)). PostgreSQL: `pg_dump`, or a base backup with WAL archiving ([below](#postgresql)). |
 | **Prune digests** | The rows pruning deleted, which the audit and scrub still account for. | `engine.ledger_digest_dir`, or `<database file>.ledger-digests/` beside a SQLite file. **On PostgreSQL, set `engine.ledger_digest_dir` to a durable directory** (the commands below use `/var/lib/vtop/ledger-digests`): unset, the digests go to `<engine.work_dir>/ledger-digests`, which is scratch and is not what this page backs up. Copy it **after** the ledger backup, so no digest a backed-up row needs is missing. |
 | **The bucket** | The archive itself: objects and manifests. | Bucket versioning, replication or the store's backup. With `upload.require_object_versioning`, manifests are pinned by version, so an overwritten manifest cannot roll a batch back. |
+| **The metadata of the cluster plane**, if you run it | The last resort when a majority of the metadata voters has lost its disks. **There is no tested way to restore it.** | `vtopctl meta backup`, from v0.14.0 ([below](#take-a-backup-of-the-metadata)). |
 | **Config and secrets** | To rebuild the engine. | Your configuration management. Never commit the secrets. |
 
 `engine.work_dir` is scratch and needs no backup.
@@ -399,13 +400,15 @@ count and last link it prints: a chain cannot show rows removed from its end
 ## The metadata tier
 
 This section is about the cluster plane: the metadata nodes (`vtop-node meta`,
-or the metadata role of a `vtop-node node`) and the data nodes they serve. It
-holds for every release up to v0.13.3.
+or the metadata role of a `vtop-node node`) and the data nodes they serve. From
+v0.14.0 a command takes a backup. What it says of older copies holds for every
+release, because nothing restores one yet.
 
 !!! warning "Do not restore the metadata tier from a backup if anything else is possible"
     An older copy can lose acknowledged records, without an error. There is no
-    tested procedure for it. This section was written from the code. Nothing in
-    it was run on a cluster.
+    tested procedure for it, also not for a copy from `vtopctl meta backup`. What
+    this section says about restoring was written from the code. Nothing of that
+    was run on a cluster.
 
 ### When you do not need a backup
 
@@ -417,6 +420,101 @@ holds for every release up to v0.13.3.
 
 Only when a majority of the voters has lost its disks for good is nothing left
 but a copy. `vtopctl` has no command that continues with the voters that remain.
+
+### Take a backup of the metadata
+
+`vtopctl meta backup` has the metadata node that leads write a copy of the whole state. A
+copy of the `data_dir` of a running voter is not the same: its files change while you copy
+them, so the copy can be unusable.
+
+**Prepare.** Give every metadata node a directory for backups, because the one that
+leads at that moment writes the file:
+
+```yaml
+# in the config of each metadata node; not in the Helm chart yet
+backup_dir: /var/backups/vtop-meta
+backup_max_files: 16
+```
+
+Create the directory yourself, owned by the user of the node, with mode 0700. If it can be
+on another filesystem than `data_dir`, put it there: a backup that fills the disk of
+`data_dir` stops the voter. On a node with both roles, keep it out of the `data_dir` of
+the data role too. A node that finds something wrong with the directory says so when it
+starts. If the directory gives no answer, as a mount whose server is gone, the node starts
+after five seconds without it, and refuses backups until it answers. Under systemd with
+`ProtectSystem=strict`, name it in `ReadWritePaths=`. The keys are in the
+[reference](../configure/reference.md#metadata-node-backups). **A node before v0.14.0
+refuses to start with these keys,** so add them after the upgrade of that node.
+
+**Take one,** with an operator certificate:
+
+```bash
+vtopctl meta backup --config /etc/vtop/admin.yaml
+```
+
+It prints the id of the node that wrote it, the file, its BLAKE3, and the log entry up to
+which the state goes. Writes go on meanwhile. They wait only while the state is encoded,
+as for each snapshot a voter writes by itself: about half a second for 255 MiB, 0.14 s for
+64 MiB. While it writes a backup, the node needs more memory, about two to two and a half
+times the size of the file. In a measurement with 800,000 topics the file had 151 MiB, a
+whole backup took less than two seconds, and the memory rose by 313 MiB.
+
+There are two files, readable by the node's user only, because they hold the names of
+all topics and consumer groups and the addresses of the nodes:
+
+- `meta-backup-<time>-<log index>-<id>.vmsnap` is the state, in the format of a
+  snapshot. It gets this name only when it is complete, so a node that is stopped in the
+  middle leaves no file that looks like a backup. What it can leave are
+  `.meta-backup-*.tmp` files, and a `.json` without its `.vmsnap`. Delete those.
+- The `.json` beside it says what is in it: the cluster, the log index and term, the
+  feature level, the voters and learners, and how many records and ranges there are. It is
+  small, and names no topic.
+
+**Copy both files off that host, then check the copy.** A backup on the disk of a voter
+is lost with it. The check needs no cluster:
+
+```bash
+vtopctl meta backup verify meta-backup-20270101T120000Z-00000000000000000812-<id>.vmsnap
+```
+
+It ends with an error if the file is damaged or cut, or if anything the `.json` says of
+the state is not so in the file. It does not say whether the copy is recent: each grant of
+a lease and each topic that came after the log index is missing in it.
+
+**How often.** Every day, and after each change of the voters, of a range's replica set
+or of the feature level. Take one again rather than keep an old one: the
+older it is, the more it has forgotten, as the next part explains. Keep
+them in a place that outlives the cluster, and as closed as the metadata itself.
+
+**Which release can read one.** A later release has to read a backup of today. Its format
+is that of a metadata snapshot, and the tests of each build open the snapshots that
+earlier releases wrote. An older release need not read a newer one. From v0.14.0, the
+first with `verify`, that command then says so, by the version of the file and by the
+metadata feature level in it. So note the release that wrote the backup, which the
+`.json` names, and keep the `vtopctl` of that release with the backups.
+
+**What is not in it.** The file has the metadata nodes of that moment. It does not have
+the node ids that were used before and removed. Keep a list of them with the backups,
+because a new metadata node must never get an id that another one had.
+
+**Nothing deletes a backup.** When the directory holds `backup_max_files` of them, the
+next one is refused, and the message says so. What an interrupted backup left, a
+`.meta-backup-*.vmsnap.tmp`, counts as one too. The limit keeps a script that runs wild from
+filling a disk. Delete the old ones after you checked their copies.
+
+| What `vtopctl meta backup` says | What to do |
+|---|---|
+| `no backup_dir is configured there` | The node that leads has no `backup_dir`. Set it on every metadata node |
+| `backup_max_files is ...` | Copy the backups away, and delete them |
+| `could not make sure that it still leads` | The metadata nodes have no majority. Nothing was written. Repair that first, and then ask again |
+| `this node is writing another backup` | Wait for that one |
+| `of a release that has no vtopctl meta backup` | Upgrade every metadata node |
+| `its backup_dir ... does not answer since the node started` | Look at that mount. When it answers, the node takes backups again without a restart |
+| `the backup may have been written` | The connection broke. Look in the directory of that node |
+| `may be there all the same` | The last step failed. If the file has its name, it is whole: check it with `verify`, and take another one |
+| `no answer about the backup within ...` | The command waits for 30 minutes at most. Look at the disk of `backup_dir` on the node that leads, and whether the file is there |
+
+Each request is in the [audit trail](auditing.md) as `cluster.backup`.
 
 ### What an older copy no longer knows
 
@@ -629,8 +727,8 @@ kept as a workflow artifact, and into the run's summary.
   removes bytes it has committed. A restore to a ledger older than a deletion
   cannot bring those bytes back from the source; the archive still holds the
   objects, and the `scrub` reads only batches a ledger or digest row names.
-- **The metadata tier.** No drill restores it, and restoring an older copy is
-  not safe: see [The metadata tier](#the-metadata-tier).
+- **The metadata tier.** No drill restores it, also not from the file that
+  `vtopctl meta backup` writes, and restoring an older copy is not safe: see [The metadata tier](#the-metadata-tier).
 - **Managed services.** A managed PostgreSQL has its own backup and
   point-in-time restore; use that, and run the checks above on the result.
 

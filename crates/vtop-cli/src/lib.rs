@@ -17,6 +17,7 @@ pub mod coverage;
 pub mod engine;
 mod failed_ranges;
 pub mod failpoints;
+mod meta_backup;
 pub mod meta_tools;
 pub mod metrics_server;
 pub mod node_tools;

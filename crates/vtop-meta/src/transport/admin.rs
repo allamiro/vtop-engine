@@ -15,9 +15,9 @@ use super::voters::{
     ANSWER_DEADLINE,
 };
 use super::wire::{
-    read_frame, write_frame, AdminAddLearnerRequest, AdminChangeMembershipRequest,
-    AdminClusterChange, AdminClusterChangeRequest, AdminError, AdminInitRequest,
-    AdminMembershipResponse, AdminProposeRequest, AdminProposeResponse,
+    read_frame, write_frame, AdminAddLearnerRequest, AdminBackupRequest, AdminBackupResponse,
+    AdminChangeMembershipRequest, AdminClusterChange, AdminClusterChangeRequest, AdminError,
+    AdminInitRequest, AdminMembershipResponse, AdminProposeRequest, AdminProposeResponse,
     AdminReadGroupCursorRequest, AdminReadGroupCursorResponse,
     AdminReadPromotionAttestationRequest, AdminReadPromotionAttestationResponse,
     AdminReadRangeLeaseRequest, AdminReadRangeLeaseResponse, AdminReadRangeReplicaSetRequest,
@@ -25,9 +25,10 @@ use super::wire::{
     AdminReadRangeTransitionsResponse, AdminReadSegmentPlacementRequest,
     AdminReadSegmentPlacementResponse, AdminStatusRequest, AdminStatusResponse, NotLeaderHint,
     TransportError, TransportResult, VtpmFrame, WireLogId, KIND_ADMIN_ADD_LEARNER_REQ,
-    KIND_ADMIN_CHANGE_MEMBERSHIP_REQ, KIND_ADMIN_CLUSTER_CHANGE_REQ, KIND_ADMIN_ERROR,
-    KIND_ADMIN_INIT_REQ, KIND_ADMIN_MEMBERSHIP_RESP, KIND_ADMIN_PROPOSE_REQ,
-    KIND_ADMIN_PROPOSE_RESP, KIND_ADMIN_READ_GROUP_CURSOR_REQ, KIND_ADMIN_READ_GROUP_CURSOR_RESP,
+    KIND_ADMIN_BACKUP_REQ, KIND_ADMIN_BACKUP_RESP, KIND_ADMIN_CHANGE_MEMBERSHIP_REQ,
+    KIND_ADMIN_CLUSTER_CHANGE_REQ, KIND_ADMIN_ERROR, KIND_ADMIN_INIT_REQ,
+    KIND_ADMIN_MEMBERSHIP_RESP, KIND_ADMIN_PROPOSE_REQ, KIND_ADMIN_PROPOSE_RESP,
+    KIND_ADMIN_READ_GROUP_CURSOR_REQ, KIND_ADMIN_READ_GROUP_CURSOR_RESP,
     KIND_ADMIN_READ_PROMOTION_ATTESTATION_REQ, KIND_ADMIN_READ_PROMOTION_ATTESTATION_RESP,
     KIND_ADMIN_READ_RANGE_LEASE_REQ, KIND_ADMIN_READ_RANGE_LEASE_RESP,
     KIND_ADMIN_READ_RANGE_REPLICA_SET_REQ, KIND_ADMIN_READ_RANGE_REPLICA_SET_RESP,
@@ -200,6 +201,13 @@ pub trait AdminHandler: Send + Sync {
     ) -> TransportResult<crate::transport::wire::AdminReadAuditTailResponse> {
         Err(TransportError::Protocol(
             "this admin handler does not serve audit tail reads".to_owned(),
+        ))
+    }
+    /// Write a backup of the state where this node is configured to, if it
+    /// leads. Defaulted to a refusal, as the others are.
+    async fn backup(&self) -> TransportResult<AdminBackupResponse> {
+        Err(TransportError::Protocol(
+            "this admin handler does not write backups".to_owned(),
         ))
     }
 }
@@ -735,6 +743,13 @@ pub fn predates_audit_tail_read(error: &TransportError) -> bool {
         .to_string())
 }
 
+/// Whether `error` is a metadata node refusing a backup because it predates the
+/// request: its dispatcher's unknown-kind refusal. It wrote nothing.
+pub fn predates_backup_request(error: &TransportError) -> bool {
+    matches!(error, TransportError::Protocol(message)
+        if *message == TransportError::UnexpectedKind(KIND_ADMIN_BACKUP_REQ).to_string())
+}
+
 /// Whether metadata refused a promotion report BECAUSE it carries lineage
 /// verdicts (#577), so the same report without them is the one to send.
 ///
@@ -897,7 +912,8 @@ pub fn resolve_endpoint(endpoint: &str) -> TransportResult<SocketAddr> {
 /// membership change, in the legacy form (kinds 15 to 17) or the one that
 /// carries a request id (kind 33, which `vtopctl meta` sends first since
 /// #706; leaving it out silenced the anonymous-write warning for those
-/// commands). Everything else is a read.
+/// commands). A backup counts as one: it changes no record of the cluster, and
+/// puts a file on the disk of a node. Everything else is a read.
 fn is_write(kind: u16) -> bool {
     matches!(
         kind,
@@ -906,6 +922,7 @@ fn is_write(kind: u16) -> bool {
             | KIND_ADMIN_ADD_LEARNER_REQ
             | KIND_ADMIN_CHANGE_MEMBERSHIP_REQ
             | KIND_ADMIN_CLUSTER_CHANGE_REQ
+            | KIND_ADMIN_BACKUP_REQ
     )
 }
 
@@ -1185,6 +1202,10 @@ async fn dispatch_admin(
             )
             .await
         }
+        KIND_ADMIN_BACKUP_REQ => {
+            let request = read_request(caller, AdminBackupRequest::decode(&frame.payload))?;
+            audited_backup(handler, authorizer, identity, request.request_id).await
+        }
         other => Err(TransportError::UnexpectedKind(other)),
     }
 }
@@ -1242,6 +1263,65 @@ fn cluster_change_record(
         issued_at_ms: None,
         replayed: false,
     }
+}
+
+/// Authorize a backup, have it written, and audit what happened. For operators
+/// only: the file holds every name and address the metadata has, and takes room
+/// on the disk of a voter.
+async fn audited_backup(
+    handler: &dyn AdminHandler,
+    authorizer: &AdminAuthorizer,
+    identity: &AdminIdentity,
+    request_id: uuid::Uuid,
+) -> TransportResult<VtpmFrame> {
+    let mut record = crate::audit::AuditRecord {
+        stage: crate::audit::AuditStage::Edge,
+        action: crate::audit::AuditAction::ClusterBackup,
+        actor: crate::audit::AuditActor::Caller(identity.clone()),
+        target_kind: "cluster",
+        target_id: None,
+        params: Vec::new(),
+        outcome: crate::audit::AuditOutcome::Success,
+        reason: None,
+        request_id: Some(request_id),
+        log_index: None,
+        log_term: None,
+        issued_at_ms: None,
+        replayed: false,
+    };
+    if let Err(refusal) = authorizer.authorize_cluster(identity) {
+        record.outcome = crate::audit::AuditOutcome::Refused;
+        record.reason = Some(format!("{}; no backup was written", refusal.message()));
+        crate::audit::emit(&record);
+        return Err(TransportError::Unauthorized(refusal.message()));
+    }
+    let result = handler.backup().await;
+    match &result {
+        // The leader the client is sent to writes the record.
+        Err(TransportError::NotLeader { .. }) => {}
+        Err(error) => {
+            record.outcome = match error {
+                TransportError::Refused(_) => crate::audit::AuditOutcome::Refused,
+                _ => crate::audit::AuditOutcome::Failure,
+            };
+            record.reason = Some(error.to_string());
+            crate::audit::emit(&record);
+        }
+        Ok(done) => {
+            record.params = vec![
+                ("node_id", done.node_id.0.to_string()),
+                ("file", done.path.clone()),
+                ("state_index", done.last_index.to_string()),
+                ("state_term", done.last_term.to_string()),
+                ("bytes", done.bytes.to_string()),
+            ];
+            crate::audit::emit(&record);
+        }
+    }
+    Ok(VtpmFrame {
+        kind: KIND_ADMIN_BACKUP_RESP,
+        payload: result?.encode()?,
+    })
 }
 
 /// Authorize a bootstrap or membership request, run it, and audit what
@@ -1412,6 +1492,24 @@ struct NoFrame {
     /// the candidate may have acted on it.
     sent: bool,
     error: TransportError,
+}
+
+/// Whether a connection ended, which says nothing about what became of the
+/// request that was on it.
+fn is_broken(error: &TransportError) -> bool {
+    matches!(error, TransportError::Io(_) | TransportError::Closed)
+}
+
+/// The connection broke with a request on it that no second voter may get.
+fn broke_with(request: &VtpmFrame, endpoint: SocketAddr, error: &TransportError) -> TransportError {
+    let then = if request.kind == KIND_ADMIN_BACKUP_REQ {
+        "the backup may have been written. Look in the backup_dir of that node"
+    } else {
+        "the change may have started. Look at `vtopctl meta status` before you ask for it again"
+    };
+    TransportError::Protocol(format!(
+        "the connection to {endpoint} broke after the request was sent ({error}); {then}"
+    ))
 }
 
 /// What asking one candidate comes to; `None` when [`ANSWER_DEADLINE`]
@@ -1679,6 +1777,12 @@ const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50
 /// walks past a node that predates a request, which only a tier of mixed
 /// releases needs.
 const SIDE_QUESTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a client waits for a backup. Far longer than one takes: 512 MiB, the
+/// largest state there can be, to a disk that writes and reads one MiB in a
+/// second. Without an end, a job that asks every day would hang for ever on a
+/// disk that does not answer.
+const BACKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 impl AdminClient {
     pub fn new(
@@ -2060,6 +2164,45 @@ impl AdminClient {
             .await
     }
 
+    /// Have the node that leads write a backup of its state into the directory
+    /// that is configured there. Operator certificates only. It takes seconds for
+    /// a large state, and after [`BACKUP_LIMIT`] nobody waits for it any more.
+    ///
+    /// A node that predates the request refuses it before it looks at who
+    /// leads, so every other member is asked before that is believed, as for
+    /// the cluster-versions read. Then it arrives as an error
+    /// [`predates_backup_request`] recognizes.
+    pub async fn backup(&self, request_id: uuid::Uuid) -> TransportResult<AdminBackupResponse> {
+        self.backup_within(BACKUP_LIMIT, request_id).await
+    }
+
+    async fn backup_within(
+        &self,
+        limit: std::time::Duration,
+        request_id: uuid::Uuid,
+    ) -> TransportResult<AdminBackupResponse> {
+        let request = VtpmFrame {
+            kind: KIND_ADMIN_BACKUP_REQ,
+            payload: AdminBackupRequest { request_id }.encode(),
+        };
+        let decode = |frame: VtpmFrame| match frame.kind {
+            KIND_ADMIN_BACKUP_RESP => Ok(AdminBackupResponse::decode(&frame.payload)?),
+            KIND_ADMIN_ERROR => Err(TransportError::Protocol(
+                AdminError::decode(&frame.payload)?.message,
+            )),
+            other => Err(TransportError::UnexpectedKind(other)),
+        };
+        let answer = self.round_trip_past_older(request, decode, predates_backup_request);
+        match tokio::time::timeout(limit, answer).await {
+            Ok(answer) => answer,
+            Err(_) => Err(TransportError::Protocol(format!(
+                "no answer about the backup within {limit:?}. It may have been written, or the \
+                 node that leads is still at it, for example because its backup_dir is on a disk \
+                 that does not answer. Look there"
+            ))),
+        }
+    }
+
     /// Send `request` as [`Self::round_trip`] does, and when the node that
     /// answers refuses it because it predates the request (`predates`), ask
     /// every other member before believing that.
@@ -2095,7 +2238,7 @@ impl AdminClient {
         let mut unanswered: Option<TransportError> = None;
         while let Some(index) = next {
             asked[index] = true;
-            match self.ask_alone(index, &request).await {
+            match self.ask_past_older(index, &request).await {
                 Ok(frame) => match redirect_of(&frame) {
                     Some(hint) => {
                         let named = hint
@@ -2122,7 +2265,13 @@ impl AdminClient {
                         }
                     }
                 },
-                Err(error) => unanswered = Some(error),
+                // Another member could lead by now, and write a second one.
+                Err(NoFrame { sent: true, error })
+                    if request.kind == KIND_ADMIN_BACKUP_REQ && is_broken(&error) =>
+                {
+                    return Err(broke_with(&request, self.endpoint_of(index), &error));
+                }
+                Err(none) => unanswered = Some(none.error),
             }
             next = (0..candidates).find(|index| !asked[*index]);
         }
@@ -2135,6 +2284,21 @@ impl AdminClient {
             // Every member predates the request.
             (refusal, _) => refusal,
         }
+    }
+
+    /// [`Self::ask_alone`] for [`Self::round_trip_past_older`]. A backup is no
+    /// question: it takes its time, and it matters whether it was sent.
+    async fn ask_past_older(
+        &self,
+        index: usize,
+        request: &VtpmFrame,
+    ) -> Result<VtpmFrame, NoFrame> {
+        if request.kind == KIND_ADMIN_BACKUP_REQ {
+            return self.attempt(index, request).await;
+        }
+        self.ask_alone(index, request)
+            .await
+            .map_err(|error| NoFrame { sent: true, error })
     }
 
     /// Linearizable read of a range's recorded replica set (#553).
@@ -2622,16 +2786,11 @@ impl AdminClient {
                     self.pass_over(index, PassedOver::Unreachable, error.to_string());
                     // A connection that broke with the request on it says
                     // nothing about what became of the request.
-                    let broke =
-                        sent && matches!(error, TransportError::Io(_) | TransportError::Closed);
+                    let broke = sent && is_broken(&error);
                     match repeat {
                         // No second voter could tell that it has it already.
                         Repeat::Once if broke => {
-                            return Err(TransportError::Protocol(format!(
-                                "the connection to {endpoint} broke after the request was sent \
-                                 ({error}); the change may have started. Look at `vtopctl meta \
-                                 status` before you ask for it again"
-                            )));
+                            return Err(broke_with(&request, endpoint, &error));
                         }
                         Repeat::Proposal if broke => {
                             let broke = format!("the connection to {endpoint} broke ({error})");
@@ -3272,8 +3431,9 @@ mod tests {
             KIND_ADMIN_ADD_LEARNER_REQ,
             KIND_ADMIN_CHANGE_MEMBERSHIP_REQ,
             KIND_ADMIN_CLUSTER_CHANGE_REQ,
+            KIND_ADMIN_BACKUP_REQ,
         ] {
-            assert!(is_write(kind), "kind {kind} changes the cluster");
+            assert!(is_write(kind), "kind {kind} changes the cluster, or a disk");
         }
         for kind in [
             KIND_ADMIN_STATUS_REQ,
@@ -3425,6 +3585,205 @@ mod tests {
         let only_old = candidates(&[(1, predating)]);
         let error = only_old.read_audit_tail(0, 256).await.unwrap_err();
         assert!(predates_audit_tail_read(&error), "{error}");
+    }
+
+    /// A backup holds every name in the metadata and takes room on a voter's
+    /// disk. Nobody but an operator gets one, and each answer but a redirect
+    /// leaves a record with the request id of the client.
+    #[tokio::test]
+    async fn a_backup_is_for_operators_and_every_outcome_is_recorded() {
+        use crate::audit::{AuditAction, AuditOutcome};
+        let recording = crate::audit::Recording::installed();
+        let ask = |client: AdminClient, nth: u128| async move {
+            let id = Uuid::from_u128(0xbacc_0000 + nth);
+            (client.backup(id).await, id)
+        };
+        let record_of = |id: Uuid| {
+            let mut records = recording.for_request(id);
+            assert!(records.len() < 2, "{records:?}");
+            records.pop()
+        };
+        for (nth, name) in [(1, NODE_A.to_string()), (2, "ops-mallory".to_owned())] {
+            let (client, handler, task) = live_endpoint(
+                AdminAuthorizer::with_operators(["ops-alice".to_owned()]),
+                &name,
+            )
+            .await;
+            let (answer, id) = ask(client, nth).await;
+            let message = answer.unwrap_err().to_string();
+            assert!(message.contains("unauthorized"), "{name}: {message}");
+            assert_eq!(handler.backups.load(Ordering::SeqCst), 0, "{name}");
+            let record = record_of(id).unwrap();
+            assert_eq!(record.action, AuditAction::ClusterBackup);
+            assert_eq!(record.outcome, AuditOutcome::Refused);
+            let reason = record.reason.unwrap();
+            assert!(reason.contains("no backup was written"), "{reason}");
+            task.abort();
+        }
+
+        let (client, handler, task) = live_endpoint(
+            AdminAuthorizer::with_operators(["ops-alice".to_owned()]),
+            "ops-alice",
+        )
+        .await;
+        let id = |nth: u128| Uuid::from_u128(0xbacc_0000 + nth);
+        assert_eq!(client.backup(id(3)).await.unwrap(), a_backup());
+        let record = record_of(id(3)).unwrap();
+        assert_eq!(record.outcome, AuditOutcome::Success);
+        assert_eq!(
+            record.params,
+            [
+                ("node_id", "2".to_owned()),
+                ("file", "/b/x.vmsnap".to_owned()),
+                ("state_index", "9".to_owned()),
+                ("state_term", "3".to_owned()),
+                ("bytes", "900".to_owned()),
+            ]
+        );
+        assert_eq!(record.log_index, None, "a backup commits no entry");
+
+        let refused = client.backup(id(4)).await.unwrap_err().to_string();
+        assert!(refused.contains("the directory is full"), "{refused}");
+        let record = record_of(id(4)).unwrap();
+        assert_eq!(record.outcome, AuditOutcome::Refused);
+        assert!(record.params.is_empty(), "{record:?}");
+
+        let unsure = client.backup(id(6)).await.unwrap_err().to_string();
+        assert!(unsure.contains("may be there all the same"), "{unsure}");
+        let record = record_of(id(6)).unwrap();
+        assert_eq!(record.outcome, AuditOutcome::Failure);
+        let reason = record.reason.unwrap();
+        assert!(
+            reason.contains("/b/x.vmsnap may be there all the same"),
+            "{reason}"
+        );
+
+        let redirected = client.backup(id(5)).await.unwrap_err();
+        assert!(
+            matches!(redirected, TransportError::NotLeader { .. }),
+            "{redirected}"
+        );
+        assert_eq!(record_of(id(5)), None, "the leader writes the record");
+        assert_eq!(handler.backups.load(Ordering::SeqCst), 4);
+        task.abort();
+    }
+
+    /// Every node refuses a kind it does not know before it looks at who leads.
+    /// So a node of an older release does not stand in the way of the leader,
+    /// which gets all the time a large state needs.
+    #[tokio::test]
+    async fn a_backup_walks_past_a_node_that_predates_it_and_waits() {
+        struct Slow;
+        #[async_trait]
+        impl AdminHandler for Slow {
+            async fn status(&self) -> TransportResult<AdminStatusResponse> {
+                Ok(stub_status(MetaNodeId(2)))
+            }
+            async fn propose(&self, _: MetadataCommand) -> TransportResult<AdminProposeResponse> {
+                unreachable!()
+            }
+            async fn init(&self, _: Vec<u64>) -> TransportResult<AdminMembershipResponse> {
+                unreachable!()
+            }
+            async fn add_learner(&self, _: u64) -> TransportResult<AdminMembershipResponse> {
+                unreachable!()
+            }
+            async fn change_membership(
+                &self,
+                _: Vec<u64>,
+                _: bool,
+            ) -> TransportResult<AdminMembershipResponse> {
+                unreachable!()
+            }
+            async fn read_range_lease(
+                &self,
+                _: AdminReadRangeLeaseRequest,
+            ) -> TransportResult<AdminReadRangeLeaseResponse> {
+                unreachable!()
+            }
+            async fn read_segment_placement(
+                &self,
+                _: AdminReadSegmentPlacementRequest,
+            ) -> TransportResult<AdminReadSegmentPlacementResponse> {
+                unreachable!()
+            }
+            async fn backup(&self) -> TransportResult<AdminBackupResponse> {
+                tokio::time::sleep(SIDE_QUESTION_TIMEOUT + Duration::from_secs(1)).await;
+                Ok(a_backup())
+            }
+        }
+        let predating = answering(admin_error("unexpected response kind 36".to_owned())).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let current = listener.local_addr().unwrap();
+        let server = AdminServer::plaintext(Arc::new(Slow), AdminAuthorizer::permissive()).unwrap();
+        let serving = tokio::spawn(server.serve(listener));
+
+        let client = candidates(&[(1, predating), (2, current)]);
+        let written = client.backup(Uuid::from_u128(1)).await.unwrap();
+        assert_eq!(written, a_backup());
+
+        let only_old = candidates(&[(1, predating)]);
+        let error = only_old.backup(Uuid::from_u128(2)).await.unwrap_err();
+        assert!(predates_backup_request(&error), "{error}");
+        assert!(!predates_audit_tail_read(&error), "{error}");
+        serving.abort();
+    }
+
+    /// The client cannot know whether the file is there, and says where to look.
+    #[tokio::test]
+    async fn a_backup_whose_connection_breaks_may_have_been_written() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                if read_frame(&mut stream).await.is_ok() {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        // Also when a node that predates the request was asked before it.
+        let predating = answering(admin_error("unexpected response kind 36".to_owned())).await;
+        for (nth, members) in [
+            vec![(1, addr), (2, addr)],
+            vec![(3, predating), (1, addr), (2, addr)],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let client = candidates(&members);
+            let error = client.backup(Uuid::from_u128(3)).await.unwrap_err();
+            assert!(
+                error.to_string().contains("Look in the backup_dir"),
+                "{members:?}: {error}"
+            );
+            assert_eq!(asked.load(Ordering::SeqCst), nth + 1, "{members:?}: once");
+        }
+    }
+
+    /// A job that asks every day does not hang for ever.
+    #[tokio::test]
+    async fn a_backup_that_is_never_answered_ends_the_wait() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut silent = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = read_frame(&mut stream).await;
+                silent.push(stream);
+            }
+        });
+        let client = candidates(&[(1, addr)]);
+        let waited = client.backup_within(Duration::from_millis(200), Uuid::from_u128(4));
+        let error = tokio::time::timeout(Duration::from_secs(20), waited)
+            .await
+            .expect("the wait has an end")
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("It may have been written"),
+            "{error}"
+        );
     }
 
     /// Every request that cannot be decoded, and a frame that cannot be read, is
@@ -3719,6 +4078,7 @@ mod tests {
         proposals: AtomicUsize,
         membership_changes: AtomicUsize,
         tail_reads: AtomicUsize,
+        backups: AtomicUsize,
         /// A proposal is answered once this has a permit.
         hold: Option<Arc<Semaphore>>,
     }
@@ -3815,6 +4175,39 @@ mod tests {
                 read_at_applied_index: request.after_index,
                 entries: Vec::new(),
             })
+        }
+
+        /// The first one is written, the second one refused, of the third one the
+        /// node is not sure, and the fourth one is another node's to write.
+        async fn backup(&self) -> TransportResult<AdminBackupResponse> {
+            match self.backups.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(a_backup()),
+                1 => Err(TransportError::Refused("the directory is full".to_owned())),
+                2 => Err(TransportError::Protocol(
+                    "/b/x.vmsnap may be there all the same".to_owned(),
+                )),
+                _ => Err(TransportError::NotLeader {
+                    message: "not the metadata leader".to_owned(),
+                    leader: None,
+                }),
+            }
+        }
+    }
+
+    fn a_backup() -> AdminBackupResponse {
+        AdminBackupResponse {
+            node_id: MetaNodeId(2),
+            path: "/b/x.vmsnap".to_owned(),
+            last_index: 9,
+            last_term: 3,
+            feature_level: 11,
+            ranges: 1,
+            bytes: 900,
+            blake3: [1; 32],
+            taken_at_ms: 0,
+            held: 1,
+            unfinished: 0,
+            max_files: 16,
         }
     }
 

@@ -238,6 +238,7 @@ async fn a_command_that_was_not_sent_is_recorded() {
             "cluster.enable_features",
             vec!["enable-features", "--level", &level],
         ),
+        ("cluster.backup", vec!["backup"]),
     ];
     let mut expected = Vec::new();
     for (action, command) in commands {

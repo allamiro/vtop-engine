@@ -10,6 +10,7 @@
 
 pub mod applied;
 pub mod audited;
+pub mod backup;
 pub mod hardstate;
 pub mod log;
 pub mod membership_log_id;
@@ -291,7 +292,7 @@ pub(crate) fn write_atomic(env: &Env, path: &Path, bytes: &[u8]) -> MetaStoreRes
         ".{file_name}.{}.tmp",
         Uuid::from_u128(env.rng.next_u128())
     ));
-    write_new(env, &temporary, bytes)?;
+    write_new(env, &temporary, bytes, OpenMode::CreateNew)?;
     if let Err(source) = env.storage.rename(&temporary, path) {
         let _ = env.storage.remove_file(&temporary);
         return Err(io_error(path, source));
@@ -299,11 +300,12 @@ pub(crate) fn write_atomic(env: &Env, path: &Path, bytes: &[u8]) -> MetaStoreRes
     sync_parent(env.storage.as_ref(), path)
 }
 
-/// Write and sync a file that is not there yet. A failed write leaves none.
-fn write_new(env: &Env, path: &Path, bytes: &[u8]) -> MetaStoreResult<()> {
+/// Write and sync a file that is not there yet, with a mode that creates it. A
+/// failed write leaves none.
+fn write_new(env: &Env, path: &Path, bytes: &[u8], create: OpenMode) -> MetaStoreResult<()> {
     let mut file = env
         .storage
-        .open(path, OpenMode::CreateNew)
+        .open(path, create)
         .map_err(|source| io_error(path, source))?;
     let written = std::io::Write::write_all(&mut file, bytes).and_then(|()| file.sync_data());
     drop(file);

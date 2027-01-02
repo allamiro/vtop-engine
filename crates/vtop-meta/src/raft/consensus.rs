@@ -9,6 +9,7 @@
 use crate::command::{MetadataCommand, MetadataResponse};
 use crate::keys::MetaKey;
 use crate::keys::MetaNodeId;
+use crate::raft::backups::Backups;
 use crate::raft::convert::{membership_to_meta, to_meta_index, vote_to_hard_state};
 use crate::raft::group_room::{GroupRoom, Refused};
 use crate::raft::observation::{MetaStateSize, RaftObservation, RaftServerState};
@@ -19,8 +20,8 @@ use crate::transport::admin::{
     AdminHandler, ClusterChangeDone, ClusterChangeFailed, ProposalCaller,
 };
 use crate::transport::wire::{
-    AdminClusterChange, AdminMembershipResponse, AdminProposeResponse, AdminStatusResponse,
-    TransportError, TransportResult, WireLogId,
+    AdminBackupResponse, AdminClusterChange, AdminMembershipResponse, AdminProposeResponse,
+    AdminStatusResponse, TransportError, TransportResult, WireLogId,
 };
 use crate::transport::wire::{
     AdminGroupCursorView, AdminLeaseView, AdminRangeReplicaSetView, AdminReadGroupCursorResponse,
@@ -132,7 +133,7 @@ pub trait MemberVersionProbe: Send + Sync {
 pub const MEMBER_VERSION_ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long the leader keeps trying to confirm that it is current before it
-/// refuses a membership change, and the pause between two tries. One try is
+/// refuses a membership change or a backup, and the pause between two tries. One try is
 /// one round of heartbeats with the heartbeat interval as its deadline (60 ms
 /// by default), which a healthy but busy cluster misses now and then.
 const MEMBERSHIP_FENCE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -253,6 +254,7 @@ pub struct OpenraftConsensus {
     unattributed_noted_term: std::sync::atomic::AtomicU64,
     /// How large the state may be for a new consumer group.
     group_room: GroupRoom,
+    backups: Backups,
 }
 
 /// Milliseconds since the Unix epoch, as the metadata leader sees them.
@@ -276,6 +278,7 @@ impl OpenraftConsensus {
             member_probe: std::sync::RwLock::new(None),
             unattributed_noted_term: std::sync::atomic::AtomicU64::new(0),
             group_room: GroupRoom::default(),
+            backups: Backups::default(),
         }
     }
 
@@ -379,9 +382,9 @@ impl OpenraftConsensus {
         })
     }
 
-    /// The read fence a membership change starts behind, tried again until
-    /// [`MEMBERSHIP_FENCE_PATIENCE`] is over: a missed heartbeat round is no
-    /// reason to refuse an operator, and nothing has been written yet.
+    /// The read fence a membership change or a backup starts behind, tried again
+    /// until [`MEMBERSHIP_FENCE_PATIENCE`] is over: a missed heartbeat round is
+    /// no reason to refuse an operator, and nothing has been written yet.
     async fn membership_fence(&self) -> ConsensusResult<()> {
         let deadline = tokio::time::Instant::now() + MEMBERSHIP_FENCE_PATIENCE;
         loop {
@@ -851,6 +854,16 @@ impl OpenraftConsensus {
             .transition_mac_key
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(key);
+    }
+
+    /// Write backups into `dir` from now on, when this node leads.
+    pub fn set_backup_dir(&self, dir: crate::storage::backup::BackupDir) {
+        self.backups.set_dir(dir);
+    }
+
+    /// Refuse every backup, for this reason, until a directory is set.
+    pub fn refuse_backups(&self, why: String) {
+        self.backups.refuse(why);
     }
 
     /// Attach the applied state so this node can serve linearizable reads.
@@ -1955,6 +1968,33 @@ impl AdminHandler for OpenraftConsensus {
         )
         .await
         .map_err(to_transport_error)
+    }
+
+    async fn backup(&self) -> TransportResult<AdminBackupResponse> {
+        let Some(store) = self.store.clone() else {
+            return Err(TransportError::Refused(
+                "this node was built without applied state and has nothing to back up".to_owned(),
+            ));
+        };
+        // Before anything else, so that a node that does not lead sends the
+        // client on, whatever is configured there. And a former leader that
+        // has not heard of the next one finds no majority: it must not call
+        // what it has the state of now.
+        self.membership_fence()
+            .await
+            .map_err(|error| match error {
+                redirect @ ConsensusError::NotLeader { .. } => redirect,
+                error => ConsensusError::Refused(format!(
+                    "this node could not make sure that it still leads, so no backup was \
+                     written: {error}"
+                )),
+            })
+            .map_err(to_transport_error)?;
+        let node_id = self.raft.metrics().borrow().id;
+        self.backups
+            .take(store, node_id)
+            .await
+            .map_err(to_transport_error)
     }
 
     async fn status(&self) -> TransportResult<AdminStatusResponse> {
