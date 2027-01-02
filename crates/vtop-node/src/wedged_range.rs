@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
-use vtop_broker::fencing_epochs::{EpochStart, FencingEpochJournal};
+use vtop_broker::fencing_epochs::{end_on_disk, EpochStart, FencingEpochJournal};
 use vtop_broker::inherited::{FencedHistory, Rival};
 use vtop_broker::lease_term::LeaseTerm;
 use vtop_broker::missing_records::MissingRecords;
@@ -692,29 +692,33 @@ impl QuorumProbe for Plane {
                 provable: self.candidate_history_is_provable(),
                 next_offset: Some(own.next_offset()),
             }),
+            epoch_starts: history.clone(),
         }];
         for node in self.peers() {
+            let answered = up(&self.replicas, node).map(|replica| {
+                // It leaves disputed records out of its status, as the real one does.
+                let (_, says) = replica.replication_status();
+                let theirs = replica.epoch_starts();
+                let next_offset = end_on_disk(says, theirs.last().map(|last| last.start_offset));
+                let lineage = fenced_lineage(&history, &theirs, next_offset, 0, own.next_offset());
+                let answer = PeekedReplica {
+                    provable: lineage.is_provable(),
+                    next_offset: Some(next_offset),
+                };
+                (answer, theirs)
+            });
+            let (answer, epoch_starts) = answered.unzip();
             peeked.push(ReplicaPeek {
                 node_uuid: node_id(node),
-                answer: up(&self.replicas, node).map(|replica| {
-                    let next_offset = replica.next_offset();
-                    let lineage = fenced_lineage(
-                        &history,
-                        &replica.epoch_starts(),
-                        next_offset,
-                        0,
-                        own.next_offset(),
-                    );
-                    PeekedReplica {
-                        provable: lineage.is_provable(),
-                        next_offset: Some(next_offset),
-                    }
-                }),
+                answer,
+                epoch_starts: epoch_starts.unwrap_or_default(),
             });
         }
+        let known = known.map(|known| known.past_longer_answers(Some(own.next_offset())));
         // The first answer that is news ends the look, this node's own first,
         // and what comes after it is not seen: as in the real probe.
-        match known.and_then(|known| peeked.iter().position(|peek| known.is_news(peek))) {
+        let news = known.and_then(|known| peeked.iter().position(|peek| known.is_news(peek)));
+        match news {
             Some(news) => peeked.truncate(news + 1),
             None => {
                 self.wait_for_the_lost(budget.unwrap_or_default(), None)

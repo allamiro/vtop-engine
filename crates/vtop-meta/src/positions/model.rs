@@ -187,6 +187,15 @@ impl Log {
         };
         kept.standing_of(u64::from(self.len), history)
     }
+
+    /// Whether it may have every record up to the mark, for all that its history shows.
+    fn may_hold(&self, kept: &RangeReplicaPositionsRecord) -> bool {
+        let shows_another = match self.standing(kept) {
+            Standing::AnotherRecord(found) => found.own.is_some(),
+            _ => false,
+        };
+        u64::from(self.len) >= kept.mark.offset && !shows_another
+    }
 }
 
 impl Log {
@@ -285,6 +294,8 @@ struct World {
     was_attested: bool,
     /// The renewal of a leader was refused for records whose loss was accepted.
     refused_for_good: bool,
+    /// An accepted loss was used although a replica that answered had what was given up.
+    given_up_beside_a_holder: bool,
     /// For the search without [`Rules::each_grant_counts_anew`] only.
     left_over: [[u8; MOST_REPLICAS]; MOST_REPLICAS],
 }
@@ -332,6 +343,9 @@ struct Rules {
     filed_is_not_stated: bool,
     /// An accepted loss counts also for a promotion that does not name it.
     acceptance_need_not_be_named: bool,
+    /// It is not used while another replica answers and may have the records, unless the
+    /// candidate has them as well.
+    acceptance_yields_to_a_holder: bool,
     /// The only replica of a range has a renewal accepted before it writes.
     lone_leader_renews_first: bool,
 }
@@ -355,6 +369,7 @@ impl Rules {
         a_history_keeps_the_epochs: true,
         filed_is_not_stated: true,
         acceptance_need_not_be_named: true,
+        acceptance_yields_to_a_holder: true,
         lone_leader_renews_first: true,
     };
 }
@@ -396,6 +411,8 @@ enum Wrong {
     TakenForAnother,
     /// See [`World::refused_for_good`].
     RefusedForGood,
+    /// See [`World::given_up_beside_a_holder`].
+    GivenUpBesideAHolder,
 }
 
 // A failed search prints them, and nothing else reads them.
@@ -538,11 +555,27 @@ fn elect(world: &World, candidate: u8, voters: u8, rules: Rules, bounds: Bounds)
     let may_cut = agrees
         || !rules.it_agrees_before_others_cut
         || (is_named && !rules.it_leads_before_others_cut);
-    let (after, leads) = fence(world, candidate, voters, rules, bounds, may_cut);
-    match leads && !may_cut {
+    let (first, leads) = fence(world, candidate, voters, rules, bounds, may_cut);
+    let (mut after, leads) = match leads && !may_cut {
         true => fence(world, candidate, voters, rules, bounds, true),
-        false => (after, leads),
-    }
+        false => (first, leads),
+    };
+    // What the first fence left is what the candidate decided on.
+    let mark = world.kept.mark.offset;
+    let has_all = |log: &Log| log.common(&world.acknowledged) >= mark;
+    let mut others = (0..bounds.replicas).filter(|it| *it != candidate && voters & (1 << it) != 0);
+    after.given_up_beside_a_holder = leads
+        && accepts(world, candidate)
+        && !has_all(&own)
+        && others.any(|index| has_all(&first.logs[usize::from(index)]));
+    (after, leads)
+}
+
+/// Whether an operator accepted for `node` that the records up to the mark are lost.
+fn accepts(world: &World, node: u8) -> bool {
+    let made = world.attested.filter(|made| made.node == node);
+    made.and_then(|made| made.accepts)
+        .is_some_and(|mark| mark.offset >= world.kept.mark.offset)
 }
 
 /// One fence of `candidate`, and what comes of the answers. `may_cut`: it carries the
@@ -560,9 +593,7 @@ fn fence(
     world.epoch += 1;
     let mut own = world.logs[usize::from(candidate)];
     let attested = world.attested.filter(|made| made.node == candidate);
-    let accepted = attested
-        .and_then(|made| made.accepts)
-        .is_some_and(|mark| mark.offset >= world.kept.mark.offset);
+    let accepted = accepts(&world, candidate);
     if bounds.replicas == 1 {
         let acts = accepted && rules.acceptance_need_not_be_named;
         promoted(&mut world, candidate, acts, None, rules);
@@ -609,6 +640,17 @@ fn fence(
             }
         };
         answers.push((*voter, world.logs[usize::from(*voter)].len, proven));
+    }
+    if let Some(kept) = recorded(&world, bounds).filter(|_| accepted) {
+        // The record at the mark was compared by its epoch, and is the recorded one.
+        let has_them = kept.mark.epoch != 0
+            && !own.has_no_history()
+            && own.standing(&kept) == Standing::HoldsTheMark;
+        let mut others = asked.iter().filter(|voter| **voter != candidate);
+        let beside_a_holder = others.any(|voter| world.logs[usize::from(*voter)].may_hold(&kept));
+        if rules.acceptance_yields_to_a_holder && !has_them && beside_a_holder {
+            return (world, false);
+        }
     }
     let kept = world.kept;
     let may_lead = match standing.filter(|_| rules.candidate_holds_the_mark && !accepted) {
@@ -943,6 +985,9 @@ fn go_back(world: &World, copied: Copied, rules: Rules, steps: &mut Vec<(Step, W
 fn judge(world: &World, bounds: Bounds) -> Option<Wrong> {
     if world.refused_for_good {
         return Some(Wrong::RefusedForGood);
+    }
+    if world.given_up_beside_a_holder {
+        return Some(Wrong::GivenUpBesideAHolder);
     }
     for index in 0..usize::from(bounds.replicas) {
         let (log, place) = (world.logs[index], world.kept.positions[index]);
@@ -1450,22 +1495,25 @@ const OPERATOR: Bounds = Bounds {
 /// An operator who says what is true, or accepts a loss for any replica at any
 /// time, makes nothing worse: no acknowledged record goes that was not given up,
 /// no replica that has the confirmed records is said to have others, and the
-/// leader for which a loss was accepted is renewed.
+/// leader for which a loss was accepted is renewed. Where two of the replicas have no
+/// history not even the gap is reached in as many steps: a loss is not used while one of
+/// them answers, which may have all that was acknowledged.
 #[test]
 fn an_attestation_and_an_accepted_loss_leave_only_the_gap() {
-    for (name, start) in [
-        ("without a history", without_a_history()),
+    for (name, start, left) in [
+        ("without a history", without_a_history(), vec![]),
         (
             "with one",
             World {
                 leader: None,
                 ..from_one_record()
             },
+            vec![Wrong::Gap],
         ),
     ] {
         let found = search(start, Rules::ALL, OPERATOR);
         assert!(found.worlds > 1_000, "{name}: {} worlds", found.worlds);
-        assert_eq!(found.kinds(), vec![Wrong::Gap], "{name}: {:?}", found.wrong);
+        assert_eq!(found.kinds(), left, "{name}: {:?}", found.wrong);
     }
 }
 
@@ -1700,6 +1748,46 @@ fn a_wrong_word_of_an_operator_takes_no_record_from_another_replica() {
     };
     let what = "it leads before the others cut";
     expect_without(what, start, rules, bounds, Wrong::OnNoDisk);
+}
+
+/// An operator accepts the loss for the replica that went back, while node 0 was down.
+/// Then node 0 is back with all that is acknowledged. Node 1 agrees with the candidate,
+/// and the two are a majority. If that is enough, node 0 gives its records up, which are
+/// on no other disk. The same if the log of the candidate has no record of its own.
+#[test]
+fn an_accepted_loss_takes_nothing_from_a_replica_with_the_acknowledged_records() {
+    let acknowledged = Log::of(&[1, 1, 1]);
+    let mut went_back = from_a_record_that_lost(acknowledged, 4);
+    went_back.leader = None;
+    went_back.kept.mark = place(3, 1);
+    went_back.kept.positions[0] = place(3, 1);
+    went_back.kept.positions[2] = place(3, 1);
+    let mut is_short = went_back;
+    is_short.logs[2] = Log::of(&[1, 1]);
+    is_short.disk = Disk::WentBack;
+    let bounds = Bounds {
+        log: 3,
+        epochs: 5,
+        depth: 4,
+        operator: true,
+        ..THREE
+    };
+    let rules = Rules {
+        acceptance_yields_to_a_holder: false,
+        ..Rules::ALL
+    };
+    let what = "an acceptance yields to a replica with the records";
+    for start in [went_back, is_short] {
+        let found = search(start, Rules::ALL, bounds);
+        assert!(found.worlds > 100, "{} worlds", found.worlds);
+        let given_up = [Wrong::GivenUpBesideAHolder, Wrong::OnNoDisk];
+        assert!(
+            found.kinds().iter().all(|kind| !given_up.contains(kind)),
+            "{:?}",
+            found.wrong
+        );
+        expect_without(what, start, rules, bounds, Wrong::GivenUpBesideAHolder);
+    }
 }
 
 /// What it costs that an epoch is unknown. The offset alone is left, and an old

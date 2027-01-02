@@ -9,7 +9,8 @@ use vtop_meta::{ConfirmedOffset, Disagreement, PromotionRefusal};
 
 const ME: Uuid = MetadataOf::NODE;
 
-/// The fixed answers, with this node's own history.
+/// The fixed answers, with this node's own history. A replica that agrees with it has the
+/// same one, as far as its log reaches, and one of an unknown lineage has none.
 struct WithOwnHistory(Arc<FixedProbe>, Vec<EpochStart>);
 
 impl WithOwnHistory {
@@ -17,6 +18,18 @@ impl WithOwnHistory {
         let probes = self.0.probes.lock().unwrap();
         let own = probes.iter().find(|probe| probe.node_id == ME)?;
         own.local_committed_offset
+    }
+
+    fn history_of(&self, answer: &crate::promotion::ReplicaProbe) -> Vec<EpochStart> {
+        let mut history = self.1.clone();
+        if answer.node_id != ME {
+            let end = match answer.lineage {
+                vtop_meta::AnswerLineage::Unknown => 0,
+                _ => answer.local_committed_offset.unwrap_or(0),
+            };
+            history.retain(|it| it.start_offset < end);
+        }
+        history
     }
 }
 
@@ -60,12 +73,18 @@ impl QuorumProbe for WithOwnHistory {
         self.0.adopt_attested_history(fencing_epoch)
     }
     fn histories(&self, fencing_epoch: u64) -> Vec<FencedHistory> {
-        vec![FencedHistory {
-            node_id: ME,
-            fencing_epoch,
-            epoch_starts: self.1.clone(),
-            next_offset: self.own_end().unwrap(),
-        }]
+        let refusing = self.0.takes_no_fence.lock().unwrap().clone();
+        let probes = self.0.probes.lock().unwrap();
+        let fenced = probes.iter().filter(|it| !refusing.contains(&it.node_id));
+        let histories = fenced.filter_map(|answer| {
+            Some(FencedHistory {
+                node_id: answer.node_id,
+                fencing_epoch,
+                epoch_starts: self.history_of(answer),
+                next_offset: answer.local_committed_offset?,
+            })
+        });
+        histories.collect()
     }
     async fn known_epochs(
         &self,
@@ -82,7 +101,13 @@ impl QuorumProbe for WithOwnHistory {
         budget: Option<Duration>,
         known: Option<&KnownReplicas>,
     ) -> Vec<ReplicaPeek> {
-        self.0.peek(budget, known).await
+        let mut peeked = self.0.peek(budget, known).await;
+        let probes = self.0.probes.lock().unwrap();
+        for peek in &mut peeked {
+            let answer = probes.iter().find(|it| it.node_id == peek.node_uuid);
+            peek.epoch_starts = answer.map_or(Vec::new(), |it| self.history_of(it));
+        }
+        peeked
     }
 }
 
@@ -264,7 +289,7 @@ async fn another_record_at_a_mark_of_its_writer_is_a_loss() {
         ] {
             let metadata = reported(wrote, 2, &[]);
             let answers = vec![at(1, Some(60)), at_with(2, 60, lineage), at(3, third)];
-            let (mut candidate, recorder, _) = candidate(3, &metadata, &own, answers);
+            let (mut candidate, recorder, fixed) = candidate(3, &metadata, &own, answers);
             metadata.attest(ME, None);
             assert!(!candidate.ensure(3).await, "{own:?} {third:?} {lineage:?}");
             let found = Disagreement {
@@ -281,9 +306,25 @@ async fn another_record_at_a_mark_of_its_writer_is_a_loss() {
             assert!(waits(&mut candidate, 3, below).await);
 
             metadata.attest(ME, Some(wrote));
-            assert_eq!(candidate.prospect(Some(3)).await, Prospect::Promising);
-            metadata.lease(4, ME);
-            assert!(candidate.ensure(4).await);
+            let mut epoch = 3;
+            // Replica 2 reaches the mark. If its history cannot be read, or does not reach
+            // down to there, it may have the record that this node gives up. Then this node
+            // leads once replica 2 has none.
+            if name.is_none() || lineage == vtop_meta::AnswerLineage::Unknown {
+                assert!(waits(&mut candidate, 3, below).await, "{own:?} {lineage:?}");
+                metadata.lease(4, ME);
+                assert!(!candidate.ensure(4).await, "{own:?} {lineage:?}");
+                assert_eq!(accepted_loss(&recorder), None);
+                *fixed.probes.lock().unwrap() = vec![at(1, Some(60)), at(2, Some(0)), at(3, None)];
+                epoch = 4;
+            }
+            assert_eq!(
+                candidate.prospect(Some(epoch)).await,
+                Prospect::Promising,
+                "{own:?} {lineage:?}"
+            );
+            metadata.lease(epoch + 1, ME);
+            assert!(candidate.ensure(epoch + 1).await, "{own:?} {lineage:?}");
             assert_eq!(accepted_loss(&recorder), Some(wrote));
         }
     }
@@ -447,6 +488,118 @@ async fn nobody_discards_a_record_for_a_node_that_lacks_one() {
     }
 }
 
+/// An operator accepted the loss for this node while replica 3 was down. Then replica 3
+/// answers, with every acknowledged record, and replica 2 on an empty disk votes for this
+/// node. The acceptance is not used, and nobody is asked to discard anything, whether
+/// replica 3 takes the fence, or has not heard of the new epoch and refuses it. Without it
+/// this node leads.
+#[tokio::test]
+async fn an_accepted_loss_is_not_used_while_a_replica_has_the_records() {
+    let third = Uuid::from_u128(3);
+    let mark = place(50, 1);
+    for (case, under, own, end, holder, reason) in [
+        (
+            "it ends below the mark",
+            1,
+            vec![(1, 0)],
+            45,
+            at(3, Some(61)),
+            PromotionRefusal::BelowPublished,
+        ),
+        // Reported by a later leader, so that may be the same record. Replica 3 has no
+        // history that would show it.
+        (
+            "it has another name there",
+            3,
+            vec![(2, 0)],
+            60,
+            at_with(3, 60, vtop_meta::AnswerLineage::Unknown),
+            PromotionRefusal::LineageUnproven,
+        ),
+    ] {
+        for takes_the_fence in [true, false] {
+            let metadata = reported(mark, under, &[]);
+            metadata.attest(ME, Some(mark));
+            let answers = vec![at(1, Some(end)), at(2, Some(0)), holder];
+            let epoch = under + 1;
+            let (mut candidate, recorder, fixed) = candidate(epoch, &metadata, &own, answers);
+            if !takes_the_fence {
+                fixed.takes_no_fence.lock().unwrap().push(third);
+            }
+            let case = format!("{case}, the fence is taken: {takes_the_fence}");
+            assert!(!candidate.ensure(epoch).await, "{case}");
+            assert_eq!(cuts(&fixed), [false], "{case}");
+            assert_eq!(accepted_loss(&recorder), None, "{case}");
+            assert!(candidate.take_stand_aside(), "{case}");
+            assert_eq!(refused_for(&candidate, reason), 1, "{case}");
+            assert!(waits(&mut candidate, epoch, reason).await, "{case}");
+
+            fixed.probes.lock().unwrap()[2] = at(3, None);
+            assert!(candidate.outlook(None, WARN_EVERY).await.majority, "{case}");
+            let prospect = candidate.prospect(Some(epoch)).await;
+            assert_eq!(prospect, Prospect::Promising, "{case}");
+            metadata.lease(epoch + 1, ME);
+            assert!(candidate.ensure(epoch + 1).await, "{case}");
+            assert_eq!(accepted_loss(&recorder), Some(mark), "{case}");
+        }
+    }
+}
+
+/// A replica that holds more than this node votes for nobody that holds less. So it is no
+/// reason to campaign, and its answer does not end a look that the others are a part of.
+#[tokio::test]
+async fn a_longer_replica_is_no_reason_to_campaign() {
+    let metadata = reported(place(50, 1), 1, &[2]);
+    let answers = vec![at(1, Some(50)), at(2, Some(60)), at(3, None)];
+    let (candidate, _, fixed) = candidate(2, &metadata, &[(1, 0)], answers);
+    let first = candidate.outlook(None, WARN_EVERY).await;
+    assert!(!first.majority);
+    let provable: Vec<_> = first
+        .replicas
+        .iter()
+        .map(|peek| peek.answer.map(|answer| answer.provable))
+        .collect();
+    assert_eq!(provable, [Some(true), Some(false), None]);
+
+    // It grows, which is an answer that this node does not know, and replica 3 is back.
+    let known = KnownReplicas::of(&first.replicas);
+    *fixed.probes.lock().unwrap() = vec![at(1, Some(50)), at(2, Some(61)), at(3, Some(50))];
+    let second = candidate.outlook(Some(&known), WARN_EVERY).await;
+    assert_eq!(second.replicas.len(), 3, "{second:?}");
+    assert!(second.majority, "replica 3 votes for it");
+}
+
+/// This node stood for election before an operator gave up records for another replica,
+/// which then led from less. What was published before that binds nobody, so this node
+/// does not hold its history back for it.
+#[tokio::test]
+async fn an_older_floor_does_not_outlive_an_accepted_loss() {
+    let (metadata, boundary) = a_loss_was_accepted_for_the_second(Some(place(50, 1)));
+    let answers = vec![at(1, Some(40)), at(2, Some(boundary)), at(3, None)];
+    let (mut candidate, _, fixed) = candidate(3, &metadata, &[(1, 0)], answers);
+    candidate.published_floor = Some(50);
+    assert!(candidate.ensure(3).await);
+    assert_eq!(cuts(&fixed), [true]);
+}
+
+/// Metadata has promotions from before the epochs that were read for the last boundary.
+/// So nobody discards a record before the floor is read.
+#[tokio::test]
+async fn a_boundary_that_was_not_found_holds_the_history_back() {
+    let metadata = reported(place(50, 1), 1, &[2]);
+    let (mut candidate, _, _) = candidate(2, &metadata, &[(1, 0)], vec![at(1, Some(60))]);
+    let own = starts(&[(1, 0)]);
+    for (boundary, may) in [
+        (LastBoundary::None, true),
+        (LastBoundary::At(60), true),
+        (LastBoundary::At(61), false),
+        (LastBoundary::FurtherBack, false),
+    ] {
+        candidate.recorded = recorded::Recorded::read_for(2, None, boundary);
+        assert_eq!(candidate.may_cut_others(2, 60, &own), may, "{boundary:?}");
+    }
+}
+
 /// A promotion published a boundary above the mark, and nobody reported since. A node
 /// that ends below the boundary cannot lead, and its history may be that of a disk that
 /// went back. The floor is read after the fence, so the last boundary is read before.
@@ -541,40 +694,48 @@ async fn a_round_without_the_positions_fences_nobody_and_the_next_one_goes_on() 
     assert_eq!(metadata.positions_read.load(Relaxed), before + 1);
 }
 
+/// Replica 3 led from offset 50, and then replica 2 from the offset that is returned, by
+/// the word of an operator who gave up what was `lost`.
+fn a_loss_was_accepted_for_the_second(lost: Option<ConfirmedOffset>) -> (Arc<MetadataOf>, u64) {
+    const BOUNDARY: u64 = 30;
+    let level = vtop_meta::SUPPORTED_FEATURE_LEVEL;
+    let metadata = Arc::new(MetadataOf::new(level, &uuids(&[1, 2, 3])));
+    let (second, third) = (Uuid::from_u128(2), Uuid::from_u128(3));
+    metadata.lease(1, third);
+    metadata.establish(1, third, 50);
+    metadata.attest(second, lost);
+    metadata.lease(2, second);
+    let live = metadata
+        .state
+        .lock()
+        .unwrap()
+        .promotion_attestation(MetadataOf::TOPIC, MetadataOf::RANGE)
+        .cloned();
+    metadata.report(
+        2,
+        second,
+        vtop_meta::PromotionOutcome::Established {
+            boundary_offset: Some(BOUNDARY),
+            sealed_prefix_end: None,
+            quorum: vec![vtop_meta::QuorumAnswer {
+                node_uuid: second,
+                offset: BOUNDARY,
+                lineage: Some(vtop_meta::AnswerLineage::Unknown),
+            }],
+            votes: 1,
+            required: 1,
+            attestation: live,
+        },
+    );
+    (metadata, BOUNDARY)
+}
+
 /// A promotion for which an operator accepted a loss is where the range begins
 /// again. What was published before it binds nobody. A plain one changes nothing.
 #[tokio::test]
 async fn an_accepted_loss_is_a_new_start_of_what_was_published() {
     for (lost, floor) in [(Some(place(50, 1)), 30), (None, 50)] {
-        let level = vtop_meta::SUPPORTED_FEATURE_LEVEL;
-        let metadata = Arc::new(MetadataOf::new(level, &uuids(&[1, 2, 3])));
-        let (second, third) = (Uuid::from_u128(2), Uuid::from_u128(3));
-        metadata.lease(1, third);
-        metadata.establish(1, third, 50);
-        metadata.attest(second, lost);
-        metadata.lease(2, second);
-        let live = metadata
-            .state
-            .lock()
-            .unwrap()
-            .promotion_attestation(MetadataOf::TOPIC, MetadataOf::RANGE)
-            .cloned();
-        metadata.report(
-            2,
-            second,
-            vtop_meta::PromotionOutcome::Established {
-                boundary_offset: Some(30),
-                sealed_prefix_end: None,
-                quorum: vec![vtop_meta::QuorumAnswer {
-                    node_uuid: second,
-                    offset: 30,
-                    lineage: Some(vtop_meta::AnswerLineage::Unknown),
-                }],
-                votes: 1,
-                required: 1,
-                attestation: live,
-            },
-        );
+        let (metadata, _) = a_loss_was_accepted_for_the_second(lost);
         metadata.lease(3, ME);
         let source = floor_source(&metadata);
         assert_eq!(source.read(3, None, &[]).await, Ok(Some(floor)));
@@ -603,7 +764,7 @@ async fn what_was_recorded_before_a_long_leadership_is_forgotten() {
     )
     .unwrap();
     agent.promoter.published_floor = Some(50);
-    agent.promoter.recorded = recorded::Recorded::read_for(2, positions, None);
+    agent.promoter.recorded = recorded::Recorded::read_for(2, positions, LastBoundary::None);
     for (leases, floor) in [(0, Some(50)), (2, Some(50)), (2, None)] {
         tokio::time::advance(leases * config.lease_duration).await;
         agent.forget_refusals_under_a_leader(3);

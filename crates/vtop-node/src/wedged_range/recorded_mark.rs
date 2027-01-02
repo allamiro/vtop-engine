@@ -758,7 +758,7 @@ async fn an_accepted_loss_beside_the_last_copy(is_newer: bool, then: LastCopy) {
         assert_eq!(holds(&cluster, A), acknowledged);
     } else {
         assert_eq!(next.node, C);
-        assert_eq!(holds(&cluster, C), of_c);
+        assert_eq!(cluster.replica(C).next_offset(), of_c.0);
     }
 }
 

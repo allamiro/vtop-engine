@@ -51,6 +51,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 use vtop_broker::confirmed_positions::PositionsReport;
+use vtop_broker::fencing_epochs::{end_on_disk, EpochStart};
 use vtop_broker::inherited::{FencedHistory, Rival};
 use vtop_broker::lease_term::{LeaseExpiry, LeaseTerm, Moment};
 use vtop_broker::missing_records::MissingRecords;
@@ -389,18 +390,22 @@ pub trait QuorumProbe: Send + Sync {
 }
 
 /// One replica as [`QuorumProbe::peek`] found it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplicaPeek {
     pub node_uuid: Uuid,
     /// `None` when it did not answer.
     pub answer: Option<PeekedReplica>,
+    /// Its epoch history, empty if it has none or did not answer. Not a part of the
+    /// answer: a history that grows by an epoch is no news.
+    pub epoch_starts: Vec<EpochStart>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeekedReplica {
     /// Whether the candidate can prove this replica's lineage.
     pub provable: bool,
-    /// Where its log ends; `None` when the view cannot say.
+    /// Where its log ends, with the records that it keeps in dispute; `None` when the
+    /// view cannot say.
     pub next_offset: Option<u64>,
 }
 
@@ -413,6 +418,8 @@ pub struct KnownReplicas {
     /// The replicas that hold less than they once confirmed, and how much that
     /// was. An answer below it is no news.
     behind: std::collections::BTreeMap<Uuid, u64>,
+    /// Where the log of the node that looks ends. One that holds more gives it no vote.
+    own_end: Option<u64>,
 }
 
 impl KnownReplicas {
@@ -435,9 +442,12 @@ impl KnownReplicas {
                 .behind
                 .get(&peek.node_uuid)
                 .is_some_and(|confirmed| answer.next_offset.is_some_and(|end| end < *confirmed));
+            let is_longer = self.own_end.zip(answer.next_offset);
+            let is_longer = is_longer.is_some_and(|(own, end)| end > own);
             answer.provable
                 && !(self.empty_is_no_news && answer.next_offset == Some(0))
                 && !is_behind
+                && !is_longer
                 && self.answers.get(&peek.node_uuid) != Some(&answer)
         })
     }
@@ -466,6 +476,15 @@ impl KnownReplicas {
             .map(|replica| (replica.node, replica.confirmed))
             .collect();
         self
+    }
+
+    /// The same for a node whose log ends at `own_end`: the answer of a replica that
+    /// holds more does not end its look, or it would not hear the others.
+    pub fn past_longer_answers(&self, own_end: Option<u64>) -> Self {
+        Self {
+            own_end,
+            ..self.clone()
+        }
     }
 }
 
@@ -894,10 +913,14 @@ impl QuorumProbe for ReplicaPlaneProbe {
                         self.client.known_epochs(addr, name, node, &self.range),
                     )
                     .ok()?;
+                    let last = known.epoch_starts.last();
                     Some(EpochAnswer {
                         node_uuid: node,
-                        next_offset: Some(status.next_offset),
-                        last_epoch: known.epoch_starts.last().map(|last| last.epoch),
+                        next_offset: Some(end_on_disk(
+                            status.next_offset,
+                            last.map(|last| last.start_offset),
+                        )),
+                        last_epoch: last.map(|last| last.epoch),
                         highest: known.highest_epoch,
                     })
                 };
@@ -945,9 +968,10 @@ impl ReplicaPlaneProbe {
         known: Option<&KnownReplicas>,
     ) -> Vec<ReplicaPeek> {
         use futures::stream::StreamExt;
-        let is_news = |peek: &ReplicaPeek| known.is_some_and(|known| known.is_news(peek));
         let own_history = &self.view.epoch_starts();
         let own_next = self.view.local_next_offset();
+        let known = known.map(|known| known.past_longer_answers(own_next));
+        let is_news = |peek: &ReplicaPeek| known.as_ref().is_some_and(|known| known.is_news(peek));
         let deadline = budget.map(|budget| tokio::time::Instant::now() + budget);
         let own = ReplicaPeek {
             node_uuid: self.node_uuid,
@@ -955,9 +979,11 @@ impl ReplicaPlaneProbe {
                 provable: self.candidate_history_is_provable(),
                 next_offset: own_next,
             }),
+            epoch_starts: own_history.clone(),
         };
+        let is_enough = is_news(&own);
         let mut peeked = vec![own];
-        if is_news(&own) {
+        if is_enough {
             return peeked;
         }
         let mut asking: futures::stream::FuturesUnordered<_> = self
@@ -984,35 +1010,42 @@ impl ReplicaPlaneProbe {
                             start_offset: entry.start_offset,
                         })
                         .collect();
+                    // As its fence will answer, which does not leave disputed
+                    // records out.
+                    let newest_start = history.last().map(|last| last.start_offset);
+                    let next_offset = end_on_disk(status.next_offset, newest_start);
                     // The judgement the probe makes of a fenced answer. The
                     // log may be moving, so this one only says whether to
                     // look again.
                     let lineage = crate::promotion::fenced_lineage(
                         own_history,
                         &history,
-                        status.next_offset,
+                        next_offset,
                         0,
                         own_next.unwrap_or(u64::MAX),
                     );
-                    Some(PeekedReplica {
+                    let answer = PeekedReplica {
                         provable: lineage.is_provable(),
-                        next_offset: Some(status.next_offset),
-                    })
+                        next_offset: Some(next_offset),
+                    };
+                    Some((answer, history))
                 };
+                let answered = match deadline {
+                    Some(deadline) => tokio::time::timeout_at(deadline, ask).await.ok().flatten(),
+                    None => ask.await,
+                };
+                let (answer, epoch_starts) = answered.unzip();
                 ReplicaPeek {
                     node_uuid: follower.node_uuid,
-                    answer: match deadline {
-                        Some(deadline) => {
-                            tokio::time::timeout_at(deadline, ask).await.ok().flatten()
-                        }
-                        None => ask.await,
-                    },
+                    answer,
+                    epoch_starts: epoch_starts.unwrap_or_default(),
                 }
             })
             .collect();
         while let Some(peek) = asking.next().await {
+            let is_enough = is_news(&peek);
             peeked.push(peek);
-            if is_news(&peek) {
+            if is_enough {
                 break;
             }
         }
@@ -2689,9 +2722,12 @@ impl Promoter {
         );
         if let Some(objection) = self.objection_to(&verdict) {
             let lacks_records = matches!(objection, recorded::Objection::Lacks(_));
-            return match self.is_helped(lacks_records).await {
-                true => Prospect::Promising,
-                false => Prospect::Refusal(objection.reason()),
+            return match self
+                .word_for(&probe, refused, &answers, lacks_records)
+                .await
+            {
+                recorded::Word::Helps => Prospect::Promising,
+                _ => Prospect::Refusal(objection.reason()),
             };
         }
         match verdict {
@@ -2705,20 +2741,21 @@ impl Promoter {
                 // an attested promotion to finish, and then sets the flag
                 // above.
                 let is_below = self.ends_below_published(&answers).is_some();
-                if !probe.candidate_history_is_provable() || self.is_helped(is_below).await {
-                    return Prospect::Promising;
+                let word = self.word_for(&probe, refused, &answers, is_below).await;
+                let can_judge = probe.candidate_history_is_provable();
+                match word {
+                    recorded::Word::Helps => Prospect::Promising,
+                    recorded::Word::None if !can_judge => Prospect::Promising,
+                    _ if is_below => Prospect::Refusal(vtop_meta::PromotionRefusal::BelowPublished),
+                    _ => Prospect::Refusal(vtop_meta::PromotionRefusal::LineageUnproven),
                 }
-                if is_below {
-                    return Prospect::Refusal(vtop_meta::PromotionRefusal::BelowPublished);
-                }
-                Prospect::Refusal(vtop_meta::PromotionRefusal::LineageUnproven)
             }
             // A log that is too short grows under another leader only, and then
             // the lapsed epoch is that one's.
             crate::promotion::Promotion::BelowPublished { .. } => {
-                match self.is_helped(true).await {
-                    true => Prospect::Promising,
-                    false => Prospect::Refusal(vtop_meta::PromotionRefusal::BelowPublished),
+                match self.word_for(&probe, refused, &answers, true).await {
+                    recorded::Word::Helps => Prospect::Promising,
+                    _ => Prospect::Refusal(vtop_meta::PromotionRefusal::BelowPublished),
                 }
             }
             // Among them the verdicts that name a better holder: the
@@ -2741,9 +2778,12 @@ impl Promoter {
         let own_may_count = rule == EmptyReplicas::Counted;
         let live = self.read_live_attestation().await.ok().flatten();
         let live = live.filter(|live| live.replica_node_uuid == self.node_uuid);
-        let has_accepted_loss = live
-            .as_ref()
-            .is_some_and(|live| live.accepted_mark.is_some() && self.covers_the_mark(live));
+        // By one rule here and below, or this node sees a promise that it does not keep,
+        // or keeps waiting where it could lead.
+        let makes_up = |own_end: Option<u64>| {
+            live.as_ref()
+                .is_some_and(|live| self.makes_up_for_this_log(live, own_end))
+        };
         let mut replicas = match &self.probe {
             Some(probe) => {
                 let budget = self
@@ -2758,12 +2798,13 @@ impl Promoter {
                 let look = probe.peek(Some(budget), known.as_ref());
                 let seen = self.within_round(look).await.unwrap_or_default();
                 // This node's own answer comes first, and ends the look if it is not
-                // the known one. If an operator accepted that it lacks records, the
-                // others decide.
+                // the known one. If an operator's word makes up for what speaks against
+                // its log, the others decide.
                 let size = probe.replication_factor();
                 let is_own_alone = seen.len() == 1 && size > 1;
+                let own_end = seen.first().and_then(|own| own.answer?.next_offset);
                 if is_own_alone
-                    && has_accepted_loss
+                    && makes_up(own_end)
                     && !self.own_log_may_lead(&held_by(&seen), size)
                 {
                     let look = probe.peek(Some(budget), None);
@@ -2817,25 +2858,34 @@ impl Promoter {
             }
         }
         let counts_recorded_set = self.replica_set_mismatch().is_none();
+        let own_end = replicas
+            .iter()
+            .find(|peek| peek.node_uuid == self.node_uuid)
+            .and_then(|own| own.answer?.next_offset);
+        // A replica that holds more gives no vote, whoever was named. Were it counted,
+        // or its answer news, this node would campaign again and again for nothing, and
+        // then wait long when one comes back that does vote for it.
+        let holds_more = |answer: &PeekedReplica| {
+            let ends = own_end.zip(answer.next_offset);
+            ends.is_some_and(|(own, end)| end > own)
+        };
+        for answer in replicas.iter_mut().filter_map(|peek| peek.answer.as_mut()) {
+            answer.provable &= !holds_more(answer);
+        }
+        // An operator's word makes up for what the others cannot prove, as in the
+        // verification. One that accepts a loss does not while another replica may have
+        // the records.
+        let accepts_a_loss = live
+            .as_ref()
+            .is_some_and(|live| live.accepted_mark.is_some());
+        let is_named =
+            makes_up(own_end) && !(accepts_a_loss && !self.peeked_holders(&replicas).is_empty());
         let own = replicas
             .iter()
             .find(|peek| peek.node_uuid == self.node_uuid);
-        let own_end = own.and_then(|own| own.answer?.next_offset);
-        // An operator's word makes up for what the others cannot prove, as in the
-        // verification, and for what this log lacks only if that was accepted.
-        let reaches_the_mark = own_end.is_none_or(|end| Some(end) >= self.recorded.mark());
-        let is_named =
-            has_accepted_loss || (live.is_some() && own_log_may_lead && reaches_the_mark);
-        // A replica that holds more gives no vote, whoever was named. Were it counted,
-        // this node would campaign again and again for nothing, and then wait long when
-        // one comes back that does vote for it.
         let votes = |peek: &ReplicaPeek| {
-            peek.answer.is_some_and(|answer| {
-                let holds_more = own_end
-                    .zip(answer.next_offset)
-                    .is_some_and(|(own, end)| end > own);
-                (answer.provable || is_named) && !holds_more
-            })
+            peek.answer
+                .is_some_and(|answer| (answer.provable || is_named) && !holds_more(&answer))
         };
         let majority = self.probe.as_ref().is_some_and(|probe| {
             replicas.iter().filter(|peek| votes(peek)).count()
@@ -3528,6 +3578,25 @@ impl Promoter {
                         !lacks_records || live.accepted_mark.is_some()
                     };
                     if let Attested::Mine(live) = read.that(helps) {
+                        // Before anybody discards a record for it.
+                        if live.accepted_mark.is_some() {
+                            let holders = self.holders(&probe, fencing_epoch, &answers).await;
+                            if !holders.is_empty() {
+                                // By the verdict alone a log that is too short does not
+                                // show where too few of the answers count.
+                                let is_short = self.ends_below_published(&probes).is_some();
+                                let reason = match objection {
+                                    _ if lacks_records || is_short => {
+                                        vtop_meta::PromotionRefusal::BelowPublished
+                                    }
+                                    Some(objection) => objection.reason(),
+                                    None => vtop_meta::PromotionRefusal::LineageUnproven,
+                                };
+                                self.refuse_for_the_holders(fencing_epoch, &live, &holders, reason)
+                                    .await;
+                                return false;
+                            }
+                        }
                         objection = None;
                         let floor = match live.accepted_mark {
                             Some(_) => None,
@@ -4249,6 +4318,17 @@ struct FloorScan {
     completed_in_round: Option<u64>,
 }
 
+/// What [`FloorSource::read_last_boundary`] found at the end of the chain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LastBoundary {
+    /// No promotion published one that binds.
+    #[default]
+    None,
+    At(u64),
+    /// The epochs that were read have no promotion that says it.
+    FurtherBack,
+}
+
 /// Where a verification reads the published floor (#449) from.
 #[async_trait::async_trait]
 trait FloorSource: Send + Sync {
@@ -4291,12 +4371,11 @@ trait FloorSource: Send + Sync {
         Ok(None)
     }
 
-    /// The boundary that the newest promotions before `fencing_epoch` published, as far
-    /// as one page of the chain says, read now; `None` when none of them has one. More
-    /// can be published until the replicas are fenced, so this is a lower bound, and
-    /// [`Self::read`] has the floor.
-    async fn read_last_boundary(&self, _fencing_epoch: u64) -> Result<Option<u64>, String> {
-        Ok(None)
+    /// The boundary that the newest promotions before `fencing_epoch` published, read
+    /// now. More can be published until the replicas are fenced, so this is a lower
+    /// bound, and [`Self::read`] has the floor.
+    async fn read_last_boundary(&self, _fencing_epoch: u64) -> Result<LastBoundary, String> {
+        Ok(LastBoundary::None)
     }
 
     /// The newest Established promotion in the chain the last successful
@@ -4343,6 +4422,10 @@ struct AdminFloorSource {
 impl AdminFloorSource {
     /// How many transitions are asked for at once.
     const PAGE: u16 = 256;
+    /// How many pages before a fence are read for the last boundary: 4,096 epochs, which
+    /// is half a year of campaigns an hour apart. Metadata may know one from before them.
+    /// Then this node takes no chance, and its first fence carries no history.
+    const BOUNDARY_PAGES: usize = 16;
 }
 
 #[async_trait::async_trait]
@@ -4507,26 +4590,53 @@ impl FloorSource for AdminFloorSource {
         }
     }
 
-    async fn read_last_boundary(&self, fencing_epoch: u64) -> Result<Option<u64>, String> {
-        let budget = self.round.budget(self.rpc_deadline);
-        let from = fencing_epoch.saturating_sub(Self::PAGE.into()).max(1);
-        let read =
-            self.admin
-                .read_range_transitions(self.topic_uuid, self.range_uuid, from, Self::PAGE);
-        let page = match tokio::time::timeout(budget, read).await {
-            Ok(Ok(page)) => page,
-            Ok(Err(error)) => return Err(format!("read the last range transitions: {error}")),
-            Err(_) => {
-                return Err(format!(
-                    "read the last range transitions: no answer within {budget:?}"
-                ))
+    /// The chain from its end, one page after the other, up to the last promotion that
+    /// says what binds: one that published a boundary, or one under an accepted loss,
+    /// which ends what older ones published. At most [`Self::BOUNDARY_PAGES`].
+    async fn read_last_boundary(&self, fencing_epoch: u64) -> Result<LastBoundary, String> {
+        let mut before = fencing_epoch;
+        for _ in 0..Self::BOUNDARY_PAGES {
+            let budget = self.round.budget(self.rpc_deadline);
+            let from = before.saturating_sub(Self::PAGE.into()).max(1);
+            let (topic, range) = (self.topic_uuid, self.range_uuid);
+            let read = self
+                .admin
+                .read_range_transitions(topic, range, from, Self::PAGE);
+            let page = match tokio::time::timeout(budget, read).await {
+                Ok(Ok(page)) => page,
+                Ok(Err(error)) => return Err(format!("read the last range transitions: {error}")),
+                Err(_) => {
+                    return Err(format!(
+                        "read the last range transitions: no answer within {budget:?}"
+                    ))
+                }
+            };
+            let earlier = page.transitions.iter();
+            let earlier = earlier.take_while(|view| view.epoch_to < before);
+            let outcomes: Vec<_> = earlier.map(|view| (view.epoch_to, &view.outcome)).collect();
+            let binds = |outcome: &vtop_meta::TransitionOutcome| match outcome {
+                vtop_meta::TransitionOutcome::Reported {
+                    outcome:
+                        vtop_meta::PromotionOutcome::Established {
+                            boundary_offset,
+                            attestation,
+                            ..
+                        },
+                    ..
+                } => {
+                    let used = attestation.as_ref();
+                    boundary_offset.is_some() || used.is_some_and(|it| it.accepted_mark.is_some())
+                }
+                _ => false,
+            };
+            if from == 1 || outcomes.iter().any(|(_, outcome)| binds(outcome)) {
+                let published = vtop_meta::published_boundaries(outcomes);
+                let published = vtop_meta::published_through(&published);
+                return Ok(published.map_or(LastBoundary::None, |(_, at)| LastBoundary::At(at)));
             }
-        };
-        let earlier = page.transitions.iter();
-        let earlier = earlier.take_while(|view| view.epoch_to < fencing_epoch);
-        let published =
-            vtop_meta::published_boundaries(earlier.map(|view| (view.epoch_to, &view.outcome)));
-        Ok(vtop_meta::published_through(&published).map(|(_, offset)| offset))
+            before = from;
+        }
+        Ok(LastBoundary::FurtherBack)
     }
 
     fn grants(&self, fencing_epoch: u64) -> Option<GrantHistory> {
@@ -9737,12 +9847,25 @@ mod tests {
             None,
             "a scan read for another epoch says nothing about this one"
         );
-        // Before the fence one page is read, of the newest promotions.
-        for (epoch, boundary) in [(700, Some(77)), (600, None)] {
+        // Before the fence the chain is read from its end, up to the last promotion that
+        // published a boundary, however many epochs came to nothing since.
+        for (epoch, boundary, pages) in [
+            (700, LastBoundary::At(77), vec![444]),
+            (900, LastBoundary::At(77), vec![644, 388]),
+            (600, LastBoundary::None, vec![344, 88, 1]),
+        ] {
+            handler.asked.lock().unwrap().clear();
             assert_eq!(source.read_last_boundary(epoch).await, Ok(boundary));
-            let from = handler.asked.lock().unwrap().last().copied();
-            assert_eq!(from, Some(epoch - 256));
+            assert_eq!(*handler.asked.lock().unwrap(), pages, "{epoch}");
         }
+        handler.asked.lock().unwrap().clear();
+        let found = source.read_last_boundary(20_000).await;
+        assert_eq!(found, Ok(LastBoundary::FurtherBack));
+        assert_eq!(
+            handler.asked.lock().unwrap().len(),
+            16,
+            "it does not go on for ever"
+        );
 
         // Complete: reused within one round, so a scan that took the whole
         // round can still be verified in the next...
@@ -10325,6 +10448,8 @@ mod tests {
         cuts: std::sync::Mutex<Vec<bool>>,
         /// And how many other replicas each of them was sent to.
         sent_to: std::sync::Mutex<Vec<usize>>,
+        /// The replicas that refuse a fence, and answer a look all the same.
+        takes_no_fence: std::sync::Mutex<Vec<Uuid>>,
     }
 
     #[async_trait::async_trait]
@@ -10332,7 +10457,14 @@ mod tests {
         async fn probe(&self, fencing_epoch: u64) -> Vec<crate::promotion::ReplicaProbe> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.fenced_at.lock().unwrap().push(fencing_epoch);
-            self.probes.lock().unwrap().clone()
+            let mut answers = self.probes.lock().unwrap().clone();
+            let refusing = self.takes_no_fence.lock().unwrap();
+            for answer in answers.iter_mut() {
+                if refusing.contains(&answer.node_id) {
+                    answer.local_committed_offset = None;
+                }
+            }
+            answers
         }
         fn replication_factor(&self) -> usize {
             self.factor
@@ -10379,16 +10511,22 @@ mod tests {
             // The replicas answer in the order they are given, and the first
             // answer that is news ends the look, as in the real probe.
             let mut peeked = Vec::new();
-            for probe in self.probes.lock().unwrap().iter() {
+            let probes = self.probes.lock().unwrap();
+            let own = probes.iter().find(|it| it.node_id == Uuid::from_u128(1));
+            let own_end = own.and_then(|own| own.local_committed_offset);
+            let known = known.map(|known| known.past_longer_answers(own_end));
+            for probe in probes.iter() {
                 let peek = ReplicaPeek {
                     node_uuid: probe.node_id,
                     answer: probe.local_committed_offset.map(|offset| PeekedReplica {
                         provable: probe.lineage.is_provable(),
                         next_offset: Some(offset),
                     }),
+                    epoch_starts: Vec::new(),
                 };
+                let is_enough = known.as_ref().is_some_and(|known| known.is_news(&peek));
                 peeked.push(peek);
-                if known.is_some_and(|known| known.is_news(&peek)) {
+                if is_enough {
                     break;
                 }
             }
@@ -10407,6 +10545,7 @@ mod tests {
             history: std::sync::atomic::AtomicBool::new(false),
             cuts: std::sync::Mutex::new(Vec::new()),
             sent_to: std::sync::Mutex::new(Vec::new()),
+            takes_no_fence: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -10425,6 +10564,7 @@ mod tests {
             history: std::sync::atomic::AtomicBool::new(false),
             cuts: std::sync::Mutex::new(Vec::new()),
             sent_to: std::sync::Mutex::new(Vec::new()),
+            takes_no_fence: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -11534,6 +11674,45 @@ mod tests {
             "a peek fences nobody"
         );
         silent.abort();
+    }
+
+    /// Replica 2 has five records that this node does not have, and keeps them in dispute
+    /// since this node fenced it. It leaves them out of its status, so that a leader sends
+    /// its own in their place. To a node that stands for election they are records that it
+    /// lacks, so a look and a campaign go by the disk, as a fence does.
+    #[tokio::test]
+    async fn the_real_probe_sees_records_that_a_replica_keeps_in_dispute() {
+        let candidate_dir = tempfile::tempdir().unwrap();
+        let (candidate, _) = lineage_replica(candidate_dir.path(), Uuid::from_u128(1), 5);
+        let follower_dir = tempfile::tempdir().unwrap();
+        let (follower, meta) = lineage_replica(follower_dir.path(), Uuid::from_u128(2), 10);
+        meta.set(LINEAGE_NEW_EPOCH);
+        let mut history = candidate.epoch_starts();
+        history.push(vtop_broker::fencing_epochs::EpochStart {
+            epoch: LINEAGE_NEW_EPOCH,
+            start_offset: 5,
+        });
+        let me = Some(Uuid::from_u128(1));
+        let fenced = follower.fence_sent_by(me, LINEAGE_NEW_EPOCH, &history);
+        assert_eq!(
+            fenced.unwrap().next_offset,
+            10,
+            "precondition: it keeps them"
+        );
+        assert_eq!(follower.replication_status(), (5, 5), "precondition");
+
+        let view = Arc::clone(&candidate) as Arc<dyn CandidateLocalView>;
+        let (probe, _stop) = one_reachable_follower(view, Arc::clone(&follower)).await;
+        let budget = Some(Duration::from_secs(60));
+        let seen = probe.peek(budget, None).await;
+        let second = seen.iter().find(|it| it.node_uuid == Uuid::from_u128(2));
+        let second = second.expect("everybody is listed");
+        assert_eq!(second.answer.unwrap().next_offset, Some(10));
+        assert_eq!(second.epoch_starts, follower.epoch_starts());
+
+        let heard = probe.known_epochs(budget, &|_| false).await;
+        let second = heard.iter().find(|it| it.node_uuid == Uuid::from_u128(2));
+        assert_eq!(second.unwrap().next_offset, Some(10));
     }
 
     /// #577 through the REAL probe and fence: replica 2 holds the same ten
@@ -12894,6 +13073,7 @@ mod tests {
                         provable,
                         next_offset: Some(next),
                     }),
+                    epoch_starts: Vec::new(),
                 })
                 .collect(),
             counts_recorded_set: true,

@@ -2661,6 +2661,14 @@ fn decode_lineage(bytes: &[u8]) -> Result<LeaderLineage, String> {
     })
 }
 
+/// Where the log of a replica really ends whose status says `end` and whose newest epoch
+/// starts at `newest_start`. A replica leaves the records out of its status that it keeps
+/// in dispute with the last candidate. Its history gives them away: that candidate's epoch
+/// starts where the log ended.
+pub fn end_on_disk(end: u64, newest_start: Option<u64>) -> u64 {
+    newest_start.map_or(end, |start| start.max(end))
+}
+
 /// [`FencingEpochJournal::compare_lineage`] over two vectors neither of which
 /// is this process's journal (#577): a promotion candidate judges each fenced
 /// replica's answer by comparing the history it sent with the history the
