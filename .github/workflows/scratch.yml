@@ -1,0 +1,238 @@
+# Proof for try/purged-term-after-snapshot. This file and .github/scratch are not for main.
+name: scratch
+
+on:
+  push:
+    branches: [try/purged-term-after-snapshot]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  DEPS: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+
+jobs:
+  checks:
+    name: naming, registry, docs, patches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Naming and substantiation
+        run: |
+          bash scripts/check-naming.sh
+          bash scripts/check-egress-claims.sh
+      - name: Format registry, surface removals, threat map, action pins
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r scripts/compat/requirements.txt
+          python scripts/check-format-registry.py --base ec9661d11
+          python scripts/check-surface-deprecations.py --base ec9661d11
+          python scripts/check-threat-map.py
+          python scripts/check-action-pins.py
+      - name: The re-introduction patches still apply
+        run: |
+          set -euo pipefail
+          for patch in scripts/live-chaos/history/reintroduce/*.patch; do
+            patch -p1 --batch --forward --dry-run < "$patch" > /dev/null \
+              || { echo "::error::$patch no longer applies to this tree; refresh it"; exit 1; }
+          done
+      - name: Every piece of handling the red proof removes is there once
+        run: python .github/scratch/red_proof.py --check
+      - name: Docs
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r docs/requirements.txt
+          python scripts/check-docs-yaml.py
+          python scripts/check-config-reference.py
+          mkdocs build --strict --site-dir "$RUNNER_TEMP/site"
+
+  clippy:
+    name: fmt + clippy, and a check on the minimum version (${{ matrix.toolchain }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, 1.94.1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - if: matrix.toolchain == 'stable'
+        run: cargo fmt --all --check
+      - if: matrix.toolchain == 'stable'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # As ci.yml does it: main has a lint of its own on the older clippy.
+      - if: matrix.toolchain != 'stable'
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --workspace --all-targets --locked
+
+  test:
+    name: test ${{ matrix.package }} on ${{ matrix.base }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [vtop-meta, vtop-node, vtop-cli]
+        base: [main, v0.13.3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - if: matrix.base != 'main'
+        name: The commit on top of the release
+        run: |
+          fix=$(git rev-parse HEAD~1)
+          git checkout --quiet "$BASE"
+          git -c user.name=ci -c user.email=ci@localhost cherry-pick "$fix"
+          git log --oneline -3
+        env:
+          BASE: ${{ matrix.base }}
+      - if: matrix.base != 'main'
+        run: cargo clippy -p "$PACKAGE" --all-targets --locked -- -D warnings
+        env:
+          PACKAGE: ${{ matrix.package }}
+      - name: Test
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: cargo test -p "$PACKAGE" --locked --no-fail-fast
+
+  release-build:
+    name: vtop-meta in a release build on ${{ matrix.base }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        base: [main, v0.13.3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - if: matrix.base != 'main'
+        run: |
+          fix=$(git rev-parse HEAD~1)
+          git checkout --quiet "$BASE"
+          git -c user.name=ci -c user.email=ci@localhost cherry-pick "$fix"
+        env:
+          BASE: ${{ matrix.base }}
+      - run: cargo test -p vtop-meta --release --locked --no-fail-fast
+
+  before:
+    name: red on the code of v0.13.3, and what follows (${{ matrix.build }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [debug, release]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: The new tests fail
+        run: |
+          set -uo pipefail
+          git checkout v0.13.3 -- crates/vtop-meta/src/raft/store.rs
+          mode=()
+          [ "${{ matrix.build }}" = debug ] || mode=(--release)
+          cargo test -p vtop-meta --locked "${mode[@]}" --test interrupted_snapshot_install --no-run || exit 1
+          cargo test -p vtop-meta --locked "${mode[@]}" --test interrupted_snapshot_install --no-fail-fast > before.log 2>&1
+          cat before.log
+          for name in \
+            a_follower_that_stops_in_the_middle_of_an_install_holds_what_it_says_and_catches_up \
+            an_open_that_saves_the_purged_entry_can_stop_anywhere \
+            a_log_that_begins_after_a_snapshot_has_the_term_from_a_snapshot; do
+            grep -q "^test $name ... FAILED" before.log || { echo "::error::$name did not fail"; exit 1; }
+          done
+      - name: What the node and a follower then do
+        run: |
+          set -euo pipefail
+          cat .github/scratch/follows.rs >> crates/vtop-meta/tests/interrupted_snapshot_install.rs
+          mode=()
+          [ "${{ matrix.build }}" = debug ] || mode=(--release)
+          cargo test -p vtop-meta --locked "${mode[@]}" --test interrupted_snapshot_install -- follows_ --nocapture --test-threads=1
+
+  red:
+    name: red without the handling (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Every test fails without its handling
+        run: python3 -u .github/scratch/red_proof.py --shard ${{ matrix.shard }}/2
