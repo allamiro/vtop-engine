@@ -131,7 +131,7 @@ impl MetaRaftStore {
             .unwrap_or_else(|| storage.last_applied());
         let (delivery, progress) = super::audit_delivery::new_delivery(delivered);
         let last_membership = recover_membership(&storage)?;
-        let last_purged = recover_last_purged(&storage);
+        let last_purged = recover_last_purged(&mut storage)?;
         let vote = *storage.hard_state();
         if vote.term > LAST_TERM {
             crate::stderr_line!(
@@ -290,43 +290,43 @@ fn recover_membership(
     Ok(StoredMembership::new(membership_log_id, membership))
 }
 
-fn recover_last_purged(storage: &MetaStorage) -> Option<LogId<NodeId>> {
-    // Prefer the exact LogId the adapter persisted on purge(). Inferring from
-    // chunk layout is lossy when only whole chunks were removed.
+/// The end of what was purged, as openraft has to get it.
+///
+/// Mostly it is in `meta.purged`. It is not there when this node got a snapshot
+/// from the leader and stopped before the install had saved it. Then it is the
+/// last entry of a snapshot, and only a snapshot knows the term of that entry:
+/// the log begins after it, and its first entry can be of a later term.
+///
+/// It is saved here, because a later open can need a snapshot that is retired by
+/// then. That is right whenever this open stops: the file names an entry that a
+/// published snapshot covers, and without the file the next open finds the same.
+/// Only a node that starts comes here. A tool opens [`MetaStorage`], which writes
+/// nothing.
+fn recover_last_purged(storage: &mut MetaStorage) -> MetaStoreResult<Option<LogId<NodeId>>> {
+    let id = |term, index| to_raft_index(index).map(|index| raft_log_id(term, index));
     if let Some(purged) = storage.last_purged() {
-        return to_raft_index(purged.index).map(|index| raft_log_id(purged.term, index));
+        return Ok(id(purged.term, purged.index));
     }
-    match storage.log().first_index() {
-        Some(first) if first > 1 => {
-            let purged_meta = first - 1;
-            // Without a durable purged file, fall back to the term of the
-            // first live entry (never invent a snapshot-final term for an
-            // index the snapshot may not have covered at that term).
-            let term = storage
-                .log()
-                .read_range(first, first + 1)
-                .ok()
-                .and_then(|entries| entries.into_iter().next())
-                .map(|entry| entry.term)
-                .or_else(|| {
-                    storage
-                        .snapshots()
-                        .newest()
-                        .and_then(|meta| (meta.last_index == purged_meta).then_some(meta.last_term))
-                })
-                .unwrap_or(0);
-            to_raft_index(purged_meta).map(|index| raft_log_id(term, index))
+    let first = storage.log().first_index();
+    if first == Some(1) {
+        return Ok(None);
+    }
+    let published = storage.snapshots().published();
+    // The newest one covers all that is missing in the log, or the directory
+    // would not have opened. So it is right too, when none ends where the log
+    // begins.
+    let covered = published
+        .iter()
+        .rev()
+        .find(|snapshot| snapshot.last_index.checked_add(1) == first)
+        .or(published.last())
+        .map(|snapshot| (snapshot.last_term, snapshot.last_index));
+    match covered {
+        Some((term, index)) if index > 0 => {
+            storage.save_purged(term, index)?;
+            Ok(id(term, index))
         }
-        None => {
-            // Empty log: if a snapshot covers anything, treat it as purged
-            // through the snapshot frontier (blank-follower / post-purge).
-            let meta = storage.snapshots().newest()?;
-            if meta.last_index == 0 {
-                return None;
-            }
-            to_raft_index(meta.last_index).map(|index| raft_log_id(meta.last_term, index))
-        }
-        _ => None,
+        _ => Ok(None),
     }
 }
 

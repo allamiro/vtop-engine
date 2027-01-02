@@ -8,7 +8,9 @@
 //! a purged log, and one whose log already reaches past the snapshot. After
 //! each it asks: does the node give only entries it holds as the end of its
 //! log, does it vote by that, and do the next entries or the next snapshot of
-//! the leader bring it to the leader's state? One more test holds an install and
+//! the leader bring it to the leader's state? Then the node starts once more, now
+//! with a log that begins in a later term than the one the snapshot ends in. One
+//! more test holds an install and
 //! asks the node for votes and entries meanwhile.
 //!
 //! What another node sends goes in at the door that a running node has for it
@@ -50,7 +52,7 @@ use vtop_meta::transport::{
 };
 use vtop_meta::{
     CommandEnvelope, MetaLogConfig, MetaLogEntry, MetaLogPayload, MetaMembership, MetaNodeId,
-    MetaStorage, MetaStorageConfig, MetadataCommand,
+    MetaSnapshots, MetaStorage, MetaStorageConfig, MetadataCommand,
 };
 
 const CLUSTER: Uuid = Uuid::from_u128(0x5a4b);
@@ -62,8 +64,10 @@ const LEADER: &str = "/leader";
 const FOLLOWER: &str = "/follower";
 /// The follower's node id.
 const NODE: NodeId = 1;
-/// The term of every entry.
+/// The term of every entry that the first snapshot covers.
 const TERM: u64 = 3;
+/// The term of every entry after it. A leader was elected in between.
+const LATER_TERM: u64 = TERM + 1;
 /// What the snapshot covers that is being installed.
 const COVERED: u64 = 10;
 /// What the next snapshot of the leader covers.
@@ -77,6 +81,14 @@ fn config() -> MetaStorageConfig {
         log: MetaLogConfig {
             max_chunk_bytes: 256,
         },
+    }
+}
+
+fn term_of(index: u64) -> u64 {
+    if index > COVERED {
+        LATER_TERM
+    } else {
+        TERM
     }
 }
 
@@ -104,7 +116,7 @@ fn stored(index: u64) -> MetaLogEntry {
         MetaLogPayload::Normal(command(index))
     };
     MetaLogEntry {
-        term: TERM,
+        term: term_of(index),
         index,
         payload,
     }
@@ -117,7 +129,8 @@ fn membership() -> Membership<NodeId, EmptyNode> {
 /// openraft counts from 0, the files from 1. Entry 0 of the files is "none".
 fn log_id(index: u64) -> Option<LogId<NodeId>> {
     let raft_index = index.checked_sub(1)?;
-    Some(LogId::new(CommittedLeaderId::new(TERM, 0), raft_index))
+    let leader = CommittedLeaderId::new(term_of(index), 0);
+    Some(LogId::new(leader, raft_index))
 }
 
 fn file_index(id: Option<LogId<NodeId>>) -> u64 {
@@ -138,7 +151,10 @@ fn sent(index: u64) -> Entry<MetaRaftTypeConfig> {
 
 /// The log id as another node sends it.
 fn wire_id(index: u64) -> Option<WireLogId> {
-    (index > 0).then_some(WireLogId { term: TERM, index })
+    (index > 0).then_some(WireLogId {
+        term: term_of(index),
+        index,
+    })
 }
 
 fn vote_of(term: u64, node: u64, committed: bool) -> HardState {
@@ -304,7 +320,7 @@ async fn receive(store: &MetaRaftStore, leader: &Leader, purge_first: bool) -> b
 
 /// What this node saves when it is elected.
 fn elected() -> HardState {
-    vote_of(TERM + 1, NODE, true)
+    vote_of(LATER_TERM + 1, NODE, true)
 }
 
 /// Nobody answers this node. It counts the votes the node asks for.
@@ -402,6 +418,19 @@ async fn wait_for(
     }
 }
 
+/// What the node gives openraft as the last entry it purged is an entry of the
+/// leader, with its term. As a leader the node sends it before its first entry,
+/// and a follower that has another term there deletes what it holds.
+async fn gives_the_entry_it_purged(store: &MetaRaftStore, context: &str) -> u64 {
+    let purged = MetaRaftLogStore::new(store.clone())
+        .get_log_state()
+        .await
+        .unwrap_or_else(|error| panic!("{context}: {error}"))
+        .last_purged_log_id;
+    assert_eq!(purged, log_id(file_index(purged)), "{context}: purged");
+    file_index(purged)
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Entries,
@@ -437,10 +466,11 @@ async fn restarts_and_catches_up(
     let purged = store.with_storage(|storage| storage.last_purged());
     if let Some(purged) = purged {
         assert!(
-            purged.index <= applied && purged.term == TERM,
+            purged.index <= applied && purged.term == term_of(purged.index),
             "{context}: purged {purged:?}, applied {applied}"
         );
     }
+    gives_the_entry_it_purged(&store, context).await;
     let claimed = MetaRaftLogStore::new(store.clone())
         .get_log_state()
         .await
@@ -477,20 +507,20 @@ async fn restarts_and_catches_up(
     let door = RaftPeerHandler::new(NODE, raft.clone(), &store);
     if last > 1 {
         let shorter = PeerVoteRequest {
-            vote: vote_of(TERM + 1, 3, false),
+            vote: vote_of(LATER_TERM + 1, 3, false),
             last_log_id: wire_id(last - 1),
         };
         let answer = door.handle_vote(shorter).await.unwrap();
         assert!(!answer.vote_granted, "{context}: {answer:?}");
     }
     let equal = PeerVoteRequest {
-        vote: vote_of(TERM + 2, 2, false),
+        vote: vote_of(LATER_TERM + 2, 2, false),
         last_log_id: wire_id(last),
     };
     let answer = door.handle_vote(equal).await.unwrap();
     assert!(answer.vote_granted, "{context}: {answer:?}");
 
-    let vote = vote_of(TERM + 2, 2, true);
+    let vote = vote_of(LATER_TERM + 2, 2, true);
     let mut have = last;
     if let Next::Snapshot = next {
         door.handle_install(whole(vote, &leader.next_snapshot))
@@ -526,6 +556,18 @@ async fn restarts_and_catches_up(
             "{context}: not the leader's state"
         );
     });
+    gives_the_entry_it_purged(&store, context).await;
+    let raft = start(&store, context).await;
+    wait_for(
+        &raft,
+        context,
+        "it runs after the second start",
+        |metrics| {
+            file_index(metrics.last_applied) == END && metrics.last_log_index == Some(END - 1)
+        },
+    )
+    .await;
+    raft.shutdown().await.unwrap();
 }
 
 /// One install on a copy of `disk`, with `fault` counted from its first
@@ -628,6 +670,134 @@ async fn a_follower_that_stops_in_the_middle_of_an_install_holds_what_it_says_an
         }
     }
     assert!(runs > 500, "only {runs} interrupted installs");
+}
+
+/// The snapshot has its name, and the install came no further. A copy of `disk`.
+fn stopped_at_the_snapshot(disk: &SimDiskState, leader: &Leader) -> SimDiskState {
+    let sim = SimStorage::new();
+    sim.restore(disk);
+    MetaSnapshots::open_in(&sim.env(SEED), FOLLOWER, CLUSTER)
+        .unwrap()
+        .install(&leader.snapshot.1)
+        .unwrap();
+    sim.snapshot()
+}
+
+/// The open after such a stop saves what the install did not. It can stop there
+/// too, before any operation, in the middle of a write, or because the disk is
+/// full.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_open_that_saves_the_purged_entry_can_stop_anywhere() {
+    let leader = Leader::new();
+    for before in [Before::New, Before::Behind] {
+        let disk = stopped_at_the_snapshot(&before.disk(), &leader);
+        let sim = SimStorage::new();
+        sim.restore(&disk);
+        // A tool opens the directory like this, and leaves it as it is.
+        drop(MetaStorage::open_with(&sim.env(SEED), FOLLOWER, CLUSTER, config()).unwrap());
+        let purged = Path::new(FOLLOWER).join("meta.purged");
+        assert!(!sim.env(SEED).storage.exists(&purged).unwrap());
+
+        sim.restore(&disk);
+        let first = sim.op_count();
+        drop(open(&sim.env(SEED), "count"));
+        let end = sim.op_count();
+        let steps: Vec<_> = sim
+            .trace()
+            .into_iter()
+            .filter(|step| (first..end).contains(&step.index))
+            .collect();
+        assert!(sim.env(SEED).storage.exists(&purged).unwrap());
+        for step in steps {
+            let op = step.index - first;
+            let mut faults = vec![
+                FaultPlan::CrashBefore(op),
+                FaultPlan::FailOp {
+                    op,
+                    kind: io::ErrorKind::StorageFull,
+                },
+            ];
+            if step.kind == TraceKind::HandleWrite {
+                faults.push(FaultPlan::CrashDuringWrite {
+                    op,
+                    byte_cut: step.len as usize / 2,
+                });
+            }
+            for fault in faults {
+                let context = format!(
+                    "{before:?}, {fault:?} ({:?} {})",
+                    step.kind,
+                    step.path.display()
+                );
+                let sim = SimStorage::new();
+                sim.set_failed_sync_loses_writes(true);
+                sim.restore(&disk);
+                sim.set_fault(fault);
+                let _ = MetaRaftStore::open(&sim.env(SEED), FOLLOWER, CLUSTER, config());
+                sim.set_fault(FaultPlan::None);
+                sim.reboot();
+                restarts_and_catches_up(
+                    &sim.env(SEED_AFTER),
+                    before,
+                    Some(true),
+                    &leader,
+                    Next::Entries,
+                    &context,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+/// A directory as releases before this fix leave it: the entry after the
+/// snapshot is there, and no file says what was purged. The snapshot can be the
+/// newest one or not, and it can be gone.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_log_that_begins_after_a_snapshot_has_the_term_from_a_snapshot() {
+    let leader = Leader::new();
+    for (own_snapshot, first_is_gone) in [(false, false), (true, false), (true, true)] {
+        let context = format!("own snapshot: {own_snapshot}, the first is gone: {first_is_gone}");
+        let sim = SimStorage::new();
+        sim.restore(&stopped_at_the_snapshot(&Before::New.disk(), &leader));
+        let env = sim.env(SEED);
+        let mut storage = MetaStorage::open_with(&env, FOLLOWER, CLUSTER, config()).unwrap();
+        let installed = storage.snapshots().newest().unwrap();
+        let entries: Vec<_> = (COVERED + 1..=COVERED_NEXT).map(stored).collect();
+        storage.append(&entries).unwrap();
+        storage.apply_through(COVERED_NEXT).unwrap();
+        if own_snapshot {
+            storage.write_snapshot().unwrap();
+        }
+        assert_eq!(storage.log().first_index(), Some(COVERED + 1), "{context}");
+        assert_eq!(storage.last_purged(), None, "{context}");
+        drop(storage);
+        if first_is_gone {
+            env.storage.remove_file(&installed.path).unwrap();
+        }
+
+        let right = if first_is_gone { COVERED_NEXT } else { COVERED };
+        for _ in 0..2 {
+            let store = open(&env, &context);
+            assert_eq!(
+                gives_the_entry_it_purged(&store, &context).await,
+                right,
+                "{context}"
+            );
+            let saved = store.with_storage(|storage| storage.last_purged());
+            assert_eq!(
+                saved.map(|purged| (purged.term, purged.index)),
+                Some((term_of(right), right)),
+                "{context}"
+            );
+            let raft = start(&store, &context).await;
+            wait_for(&raft, &context, "the end of the log", |metrics| {
+                metrics.last_log_index == Some(COVERED_NEXT - 1)
+            })
+            .await;
+            raft.shutdown().await.unwrap();
+        }
+    }
 }
 
 /// What releases before v0.12.17 leave when an install does not finish: the
