@@ -52,8 +52,9 @@ It takes all of: a replica that lost its disk and is running, the leader down
 before that replica has caught up, and a candidate that was behind. If the leader
 returns first, or the empty replica is kept stopped, nothing is lost: the leader
 holds the records. A replica that is refilling is as risky as an empty one: at
-offset 5, its vote misleads in the same way. From v0.13.4 it does not count until it
-holds again what metadata knows it held, which can be less than it did hold
+offset 5, its vote misleads in the same way. From v0.13.4, and with metadata feature
+level 6 or higher, it does not count until it holds again what metadata knows it held,
+which can be less than it did hold
 ([details](#a-replica-that-comes-back-with-older-records-from-v0134)).
 
 ### The leader itself lost records
@@ -65,7 +66,7 @@ connects, the leader logs that it is `missing acknowledged records`, keeps that
 follower out, and with its other follower acknowledges new records at the offsets
 of the lost ones.
 
-In later releases a leader that finds this stops, unless it knows a reason why the
+From v0.13.4 a leader that finds this stops, unless it knows a reason why the
 replica with the records could not lead. That replica can still lead as long as
 nothing was written since the leader lost them:
 
