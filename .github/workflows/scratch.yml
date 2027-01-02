@@ -35,7 +35,7 @@ jobs:
       - name: Run it
         run: |
           bad=0
-          for ms in 20 50 100 200 300 400 600; do
+          for ms in 2 4 6 8 10 12 15 20 25 30 40 50 70 100; do
             if LATE_MS=$ms cargo test -p vtop-broker --test started_twice --locked "$T" -- --nocapture > out.txt 2>&1; then
               echo "$ms ms: passed"
             else
@@ -43,7 +43,7 @@ jobs:
             fi
             grep -E 'LATE|left:|right:|panicked' out.txt | head -30
           done
-          echo "failed: $bad of 7"
+          echo "failed: $bad of 14"
           if [ "${{ matrix.test }}" = old ]; then
             [ $bad -gt 0 ] && grep -q 'left: Stored(4)' bad.txt
           else
