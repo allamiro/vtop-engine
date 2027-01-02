@@ -573,8 +573,15 @@ mod tests {
         assert_eq!(record.standing_of(500, None), Standing::HoldsTheMark);
 
         // A later leader stated it under its own name for it, or without one.
+        record.reported_under = 9;
         record.mark.confirmed_under = 9;
         record.positions[0].confirmed = record.mark;
+        // The record was written at 7. A report at 9 does not rename it.
+        assert_eq!(standing(&record, &[(7, 0)]), Standing::HoldsTheMark);
+        assert_eq!(
+            standing(&record, &[(9, 0)]),
+            Standing::AnotherName(another(500, 7, Some(9)))
+        );
         let name = Standing::AnotherName(another(500, 7, Some(4)));
         assert_eq!(standing(&record, &[(4, 0)]), name);
         assert_eq!(

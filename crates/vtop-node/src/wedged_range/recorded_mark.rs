@@ -292,6 +292,17 @@ async fn a_copy_from_before_its_records_were_replaced_does_not_lead() {
 /// one that went down.
 #[tokio::test(start_paused = true)]
 async fn a_quiet_range_goes_on_changing_its_leader() {
+    quiet_range(true).await;
+}
+
+/// The writer went down before its first report. The next leader reports the
+/// same records under a later grant, while the replicas still name the writer.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_range_first_reported_by_the_next_leader_keeps_making_progress() {
+    quiet_range(false).await;
+}
+
+async fn quiet_range(writer_reported: bool) {
     let _clock = virtual_clock::follow();
     let lease = CONFIG.lease_duration;
     let mut cluster = Cluster::new();
@@ -302,7 +313,15 @@ async fn a_quiet_range_goes_on_changing_its_leader() {
     let mut led = first;
     for _ in 0..4 {
         let others: Vec<usize> = [A, B, C].into_iter().filter(|it| *it != led.node).collect();
-        cluster.report(led, first.fencing_epoch, &others);
+        if writer_reported || led.fencing_epoch != first.fencing_epoch {
+            cluster.report(led, first.fencing_epoch, &others);
+            let mark = cluster
+                .recorded()
+                .expect("the leader reported the mark")
+                .mark;
+            assert_eq!(mark.epoch, first.fencing_epoch);
+            assert_eq!(mark.confirmed_under == mark.epoch, writer_reported);
+        }
         cluster.kill(led.node).await;
         let next = cluster
             .leader_after(led.fencing_epoch, 4 * lease)

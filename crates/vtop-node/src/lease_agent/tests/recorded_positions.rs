@@ -521,6 +521,14 @@ async fn the_only_replica_compares_its_log_before_it_serves() {
             false,
         ),
         ("another record", Some((mark, 2)), (60, vec![(1, 0)]), false),
+        // The replica's position cannot settle this case. Its history starts
+        // after the last acknowledged record, so only the mark protects it.
+        (
+            "history begins after the record at the mark",
+            Some((mark, 2)),
+            (60, vec![(3, 50)]),
+            false,
+        ),
         (
             "another name",
             Some((place(50, 1), 2)),
