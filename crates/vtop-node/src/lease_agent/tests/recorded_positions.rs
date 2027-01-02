@@ -285,7 +285,9 @@ async fn another_record_at_a_mark_of_its_writer_is_a_loss() {
 /// Under an operator's word the answers of a replica without a history, of an empty one
 /// and of one that is behind count as votes, so they do not show that the wrong replica
 /// was named. The mark does: this node ends below it, whatever it can prove. Where no
-/// leader reported one, the same choice makes this node lead without the records.
+/// leader reported one, the same choice makes this node lead without the records. Until
+/// the verdict nobody has discarded anything for it, or the right replica, which may be
+/// one of the two, would have nothing left to lead with.
 #[tokio::test]
 async fn the_wrong_replica_is_refused_at_the_mark_also_if_an_operator_names_it() {
     let below = PromotionRefusal::BelowPublished;
@@ -311,10 +313,14 @@ async fn the_wrong_replica_is_refused_at_the_mark_also_if_an_operator_names_it()
                     }
                 };
                 let answers = vec![at_with(1, 45, lineage), second, at(3, None)];
-                let (mut candidate, _, _) = candidate(2, &metadata, &own, answers);
+                let (mut candidate, _, fixed) = candidate(2, &metadata, &own, answers);
                 metadata.attest(ME, None);
                 let leads = candidate.ensure(2).await;
                 assert_eq!(leads, !is_reported, "{lineage:?} {second:?}");
+                // A node without a history sends none, whatever it may.
+                let sends_none = own.is_empty();
+                let cuts = cuts(&fixed);
+                assert_eq!(cuts, [!is_reported || sends_none], "{lineage:?} {second:?}");
                 assert_eq!(refused_for(&candidate, below), u64::from(is_reported));
             }
         }

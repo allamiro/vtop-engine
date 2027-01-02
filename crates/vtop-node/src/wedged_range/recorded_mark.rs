@@ -562,31 +562,68 @@ async fn a_candidate_below_the_mark_leaves_the_replicas_that_reach_it() {
     a_candidate_that_went_back_cuts_nobody(2, false).await;
 }
 
-/// The same cluster, and nobody can say where A's records are to be had. The operator
-/// accepts for C that they are lost. That word is about the disks that do not answer.
-/// Here A answers, and holds more than C. It follows C all the same: now C's fence
-/// carries its history.
+/// The same cluster, and the operator attests the log of the wrong replica. C is refused
+/// at the mark, and A, the only one with the last records, still has them. So the
+/// operator can name A, and it leads.
 #[tokio::test(start_paused = true)]
-async fn an_accepted_loss_lets_a_diverged_replica_lead_the_longer_ones() {
+async fn an_operator_who_names_the_wrong_replica_costs_no_record() {
     let _clock = virtual_clock::follow();
     let lease = CONFIG.lease_duration;
     let mut cluster = Cluster::new();
-    went_back_to_a_newer_record(&mut cluster, 2).await;
+    let led = went_back_to_a_newer_record(&mut cluster, 2).await;
+    let acknowledged = (SHARED + 2, Some(1));
     cluster.start_follower(A, 0);
     cluster.start(C);
     tokio::time::sleep(20 * lease).await;
-    assert!(cluster.refused() > 0, "precondition: C stood for election");
-    assert_eq!(holds(&cluster, A), (SHARED + 2, Some(1)));
+    let refused = cluster.refused();
+    assert!(refused > 0, "precondition: C stood for election");
+
+    cluster.attest(C);
+    tokio::time::sleep(crate::lease_agent::BLIND_CAMPAIGN_FIRST + 20 * lease).await;
+    assert!(cluster.refused() > refused, "precondition: C stood again");
+    assert_eq!(cluster.led.lock().unwrap().last(), Some(&led));
+    assert_eq!(holds(&cluster, A), acknowledged);
+
+    cluster.kill(A).await;
+    cluster.start(A);
+    cluster.attest(A);
+    let back = cluster
+        .leader_after(led.fencing_epoch, 20 * lease)
+        .await
+        .expect("A has every record and the operator's word");
+    assert_eq!(back.node, A);
+    assert_eq!(holds(&cluster, A), acknowledged);
+}
+
+/// The same with a loss that the operator accepts for C. That word is about the disks
+/// that do not answer. Here A answers and holds more than C, so C does not lead and A
+/// keeps what it has. C leads without A, with any other replica.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_loss_takes_nothing_from_a_replica_that_holds_more() {
+    let _clock = virtual_clock::follow();
+    let lease = CONFIG.lease_duration;
+    let mut cluster = Cluster::new();
+    let led = went_back_to_a_newer_record(&mut cluster, 2).await;
+    cluster.start_follower(A, 0);
+    cluster.start(C);
+    tokio::time::sleep(20 * lease).await;
+    let refused = cluster.refused();
+    assert!(refused > 0, "precondition: C stood for election");
 
     cluster.accept_the_loss(C);
+    tokio::time::sleep(crate::lease_agent::BLIND_CAMPAIGN_FIRST + 20 * lease).await;
+    assert!(cluster.refused() > refused, "precondition: C stood again");
+    assert_eq!(cluster.led.lock().unwrap().last(), Some(&led));
+    assert_eq!(holds(&cluster, A), (SHARED + 2, Some(1)));
+
+    cluster.kill(A).await;
+    cluster.start_follower(B, 0);
     let next = cluster
-        .leader_after(cluster.metadata.range().fencing_epoch, 4 * lease)
+        .leader_after(led.fencing_epoch, 20 * lease)
         .await
-        .expect("the operator gave A's records up");
+        .expect("the operator gave A's records up, and B votes for C");
     assert_eq!(next.node, C);
-    assert_eq!(cluster.replica(A).next_offset(), SHARED);
-    cluster.send(next, A, SHARED..SHARED + 1);
-    assert_eq!(holds(&cluster, A), (SHARED + 1, Some(2)));
+    assert_eq!(holds(&cluster, C), (SHARED + 1, Some(2)));
 }
 
 /// A and B acknowledged records that C does not have, and both disks are gone. The
