@@ -7,7 +7,7 @@ description: Review a design, PR, or doc in vtop-engine through the reliability 
 
 Framework from chapter 1 of the book, mapped to this repo. Use it to structure a review; then drop into `ddia-replication-consensus`, `ddia-partitioning-placement`, `ddia-storage-durability`, `ddia-encoding-evolution`, or `ddia-fault-testing` for depth. Paraphrase — do not paste book text into repo docs.
 
-First read: `docs/README.md` (two planes), `docs/ARCHITECTURE.md`, `docs/NATIVE_BROKER_ARCHITECTURE.md`, `docs/ROADMAP.md` (per-release known limitations). Review against what is actually shipped, not the aspiration.
+First read: `docs/README.md` (two planes), `docs/ARCHITECTURE.md`, `docs/NATIVE_BROKER_ARCHITECTURE.md`, `docs/reference/limitations.md`, `docs/reference/data-safety-register.md` (what went wrong in this component before), `docs/operate/sizing.md`. Review against what is actually shipped, not the aspiration.
 
 ## 1. Reliability — keep working correctly when things go wrong
 
@@ -19,7 +19,7 @@ Distinguish **fault** (a component deviates from spec) from **failure** (the ser
 | Software (correlated bugs, bad input, runaway resource, cascading) | Can one poison record/frame crash every node identically? | bounded codecs (`MAX_*` limits in `vtop-meta`), `memory_budget.rs`, group-commit `Overloaded` fail-closed |
 | Human (config, operations) | Is the dangerous action hard, and the undo fast? | config key validation, `docs/PRODUCTION_HA.md`, rolling-upgrade + `scripts/upgrade-compat.sh` |
 
-Also: is there monitoring that would reveal the violated assumption (`vtop-observe`, `docs/NODE_OBSERVABILITY.md`)? Can the system check its own invariants and alert (e.g. the `verify` tooling in `vtop-cli`)? Is the fault-tolerance path *exercised* (chaos scenarios, crash sweeps), or only believed in?
+Also: is there monitoring that would reveal the violated assumption (`vtop-observe`, `docs/NODE_OBSERVABILITY.md`)? Can the system check its own invariants and alert (`vtopctl verify-manifest`, `scrub`, `audit-coverage --check-storage`, `segment compare`, `meta compare-voters`)? Is the fault-tolerance path *exercised* (chaos scenarios, crash sweeps), or only believed in?
 
 ## 2. Scalability — a question, not a label
 
@@ -52,4 +52,4 @@ Never write "X is scalable". Write: *if load grows in dimension D, what breaks f
 1. State the claim of the change in one sentence and what it must never break.
 2. Walk **all four sections** above (reliability, scalability, maintainability, and derived data/time/duties); for each, write the concrete scenario, not the principle.
 3. Prefer the smallest change that removes a failure mode. Reject premature scale work that locks in an inflexible design.
-4. Output: **findings ranked by severity**, each with scenario, evidence (file:line or doc §), fix, and the test/measurement that would confirm it. End with "what I did not check".
+4. Output: **findings ranked by severity**, each with scenario, evidence (file:line or doc §), fix, and the test/measurement that would confirm it. Read as somebody who wants to break it: for each rule look for the order of events in which it does harm, the operator's path and the upgrade included. End with "what I did not check".

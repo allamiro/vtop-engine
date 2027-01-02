@@ -1,6 +1,6 @@
 ---
 name: vtop-observability
-description: How vtop-engine tells operators what happened and who did what. Covers auditing (attributable records of every state-changing command), operator-facing log messages (what happened, what the engine did, what to do), log levels and rate limiting, Prometheus metric naming and bounded labels, redaction, and the built-in OpenTelemetry export (traces, OTLP metrics, log correlation, never blocking the batch path). Use when adding or changing a command that changes state, a log line, a metric, a failure path, recovery or scrub behaviour, or anything about OpenTelemetry, Prometheus, Grafana or alerts.
+description: Use when adding or changing a command that changes state, a log line, a metric, an alert, a dashboard, a failure or refusal path, recovery or scrub behaviour, or anything about auditing, OpenTelemetry, Prometheus or Grafana in vtop-engine.
 ---
 
 # Observability in vtop-engine
@@ -11,24 +11,22 @@ Ground truth in the tree:
 - Metrics registry: `crates/vtop-core/src/telemetry.rs`. `telemetry::metrics()` returns an `Option`, and code must behave the same when it is `None`.
 - `/metrics` server: `crates/vtop-cli/src/metrics_server.rs`, enabled by `VTOP_METRICS_ADDR`.
 - Tracing init: `init_tracing` in `crates/vtop-cli/src/commands.rs`, in text or JSON.
-- Rate-limited warnings: `warn_rate_limited` in `crates/vtop-meta/src/transport/maybe_tls.rs`.
+- Rate-limited warnings: `WarnLimiter` in `crates/vtop-adapters/src/warn_limit.rs` for the engine, `warn_rate_limited` in `crates/vtop-meta/src/transport/maybe_tls.rs` for the cluster transport.
+- Audit records: `crates/vtop-observe/src/audit.rs`, `docs/operate/auditing.md`.
 - The metric names a test pins: `crates/vtop-cli/tests/integration_metrics_endpoint.rs`.
 
 ## Auditing: who did what, when, and what changed
 
 Logs explain behaviour, and metrics show trends. **Audit records prove who changed state.** They are a separate obligation, so treat them that way.
 
-Where the evidence lives today:
-- **The state ledger:** every batch's state transitions, with `owner` (the engine name) and timestamps.
-- **The metadata Raft log:** every cluster command and promotion transition record. The admin endpoint authorizes each command by the caller's verified mTLS identity.
-- **Manifests,** pinned by version and optionally MAC'd, as evidence of what was archived.
+Every process writes the same record (`AuditEvent`) to the log target `vtop::audit`, to the file named by `VTOP_AUDIT_LOG` if set, and for ledger commands to the ledger's `audit_events` table, which is chained by hash. `vtopctl audit list` reads the table, or a file with `--file`. `audit verify` checks the chain of the table only: the file has no such proof. `docs/operate/auditing.md` is the description; the ledger's state transitions, the metadata log and the manifests are evidence beside it.
 
-There is **no single audit stream yet**. Issue #694 adds one: a `vtop::audit` tracing target, an audit row for ledger-mutating CLI actions, and `vtopctl audit list`. Until it lands, any new command that changes state must at least:
-1. **Name the actor.** Use the mTLS identity for admin commands. For local CLI actions, use the user and host, plus the engine name.
-2. **Record the action, target, redacted parameters and outcome**, including failures and refusals: a refused destructive action is itself audit-worthy.
-3. **Log it at INFO or above, never sampled or rate-limited,** with structured fields. When #694 lands, use the `vtop::audit` target.
-4. **Keep it durable where the action is durable.** A cluster action's record comes from the applied Raft command, not only the client. A ledger mutation should leave a trace in the ledger.
-5. **Be explicit for anything destructive or one-way:** `prune-ledger`, `replay`, `migrate`, `enable-features`, `node repair`, a promotion attestation. Before and after where cheap, and why.
+A new command that changes state:
+1. **Adds an `Action`** (a closed set) and the parameters it may record (an allowlist per action, never a dump of the command).
+2. **Names the actor:** the mTLS identity for admin commands; user, host and engine name for local ones.
+3. **Records the attempt first, then the outcome**, failures and refusals included. A destructive action that cannot be recorded does not run.
+4. **Says only what it knows.** If sending was answered and reading back was not, the record says that it was sent, not that it was done.
+5. **Is explicit when destructive or one-way:** what was there before, what after, and why.
 
 Audit records follow the same redaction rules below. **Never** rate-limit, sample or drop them under load; if one can't be written, the action should fail rather than run unrecorded, where that is safe.
 
@@ -63,9 +61,15 @@ Rules:
 
 - **Names:** `vtop_<noun>_total` for counters, `vtop_<noun>` for gauges, `_seconds` and `_bytes` units in the name. Register them in `vtop-core/src/telemetry.rs` and add new names to the endpoint test.
 - **The surface snapshot (#719):** every family's name, type and labels are committed in `docs/surface/metrics-engine.txt` and `metrics-node.txt`. After adding or changing one, run `scripts/update-surface-snapshots.sh`; a rename or a dropped label also needs a row in `docs/deprecations.md`. A new node collector type goes in `every_collector` in `crates/vtop-node/src/observe/surface_snapshot.rs`.
-- **Labels must have bounded cardinality:** `tenant`, `source_type`, `format`, `state`, `mode`. **Never** `batch_id`, a path, a key, a topic-partition from user input, or an error string. Those belong in logs and spans.
+- **Labels must have bounded cardinality:** `tenant`, `source_type`, `format`, `state`, `mode`, `result`, `reason`, `stage`. A node's metrics may carry `topic` and `range`, which come from the cluster's assignment. **Never** `batch_id`, a path, a key, a name taken from input, or an error string. Those belong in logs and spans.
 - **Every new failure or refusal path gets a counter,** so an alert can catch it without parsing logs. #664 and #674's `vtop_recovery_unsupported_manifest_total` are the pattern.
 - **Keep counters self-consistent across restarts.** See the comment in `commit_recovered` on counting a verification at recovery, so that `commits_total` never exceeds `verified_total`.
+
+## Alerts and dashboards
+
+- Every alert has a section in the runbook with what it means and what to do, and two promtool tests, one that fires and one that stays quiet (`observability/prometheus/tests/vtop-rules.test.yaml`). `scripts/check-alert-runbooks.py` checks that all of them exist; promtool runs them. The chart carries a copy of the rules that must match.
+- An alert fires on what the operator must act on, and clears when that is done. Test both.
+- Dashboards are generated (`observability/build-dashboards.py`); edit the generator.
 
 ## Redaction (non-negotiable)
 
@@ -80,12 +84,12 @@ Never put any of these in a log line, a metric label, a span attribute or an err
 
 Print the variable's *name*, never its value. When adding a new field, ask whether it could ever carry one of these, and add a test for any field that could.
 
-## OpenTelemetry (issue #683)
+## OpenTelemetry
 
-This is the design agreed for #683. Check the merged code before relying on a detail.
+The code is in `crates/vtop-observe/src/otel`, over OTLP/HTTP with protobuf. The engine exports traces and metrics; `vtop-node` exports no traces.
 
 - **Built in, idle by default.** It is compiled into every binary, with no opt-in Cargo feature. Export starts only when `OTEL_EXPORTER_OTLP_ENDPOINT` (or a config equivalent) is set. With nothing set there is no exporter and no background task, and startup logs one INFO line saying so and naming the variable.
-- **Traces.** One `batch` span per batch, with child spans `seal`, `compress`, `checksum`, `upload_object`, `upload_manifest`, `verify` and `commit`. Recovery's per-row decision and scrub's per-batch check get spans too.
+- **Traces.** One `batch` span per batch, with child spans `seal`, `compress`, `checksum`, `upload_object`, `upload_manifest`, `verify` and `commit`. Recovery and scrub have their own (`recovery`, `recovery_row`, `recovery_commit`, `scrub_check`; `crates/vtop-cli/src/spans.rs`).
   - Attributes: batch id, source type and name, tenant, bytes, record count, checksum algorithm, verification method and result.
   - A failed batch's span has status ERROR with the redacted message.
   - Resource: `service.name` (default `vtop-engine`), `service.version`, `service.instance.id` (the engine name), `host.name`, plus `OTEL_RESOURCE_ATTRIBUTES`.

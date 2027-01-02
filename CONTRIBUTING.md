@@ -92,23 +92,43 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-Shell changes are linted with the same pinned shellcheck CI uses, in two steps:
+Shell changes are linted with the same pinned shellcheck CI uses, in three steps
+(the `shellcheck + bats` job in `.github/workflows/ci.yml` is the authority):
 
 ```bash
 # The same file lists CI lints — a shorter one gives a false green.
-docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.11.0 \
-  docker/*.sh scripts/release-notes.sh scripts/k8s-smoke.sh \
-  scripts/k8s-forward.sh scripts/e2e-smoke.sh scripts/upgrade-compat.sh \
-  scripts/manifest-compat.sh scripts/ledger-compat.sh scripts/compat/*.sh \
-  scripts/traffic-snapshot.sh scripts/test-progress.sh scripts/check-naming.sh \
-  scripts/check-egress-claims.sh scripts/kafka-broker.sh \
+docker run --rm -v "$PWD:/mnt" -w /mnt \
+  koalaman/shellcheck:v0.11.0 docker/*.sh scripts/release-notes.sh \
+  scripts/k8s-smoke.sh scripts/k8s-forward.sh scripts/e2e-smoke.sh \
+  scripts/upgrade-compat.sh \
   scripts/archive-fetch.sh scripts/archive-linux.sh scripts/archive-suite-run.sh \
-  scripts/update-surface-snapshots.sh
+  scripts/manifest-compat.sh scripts/ledger-compat.sh scripts/compat/*.sh scripts/compat/cells/*.sh \
+  scripts/restore-drill.sh \
+  scripts/traffic-snapshot.sh scripts/test-progress.sh \
+  scripts/check-naming.sh scripts/check-egress-claims.sh \
+  scripts/check-failpoints-absent.sh scripts/kafka-broker.sh scripts/build-cache.sh \
+  scripts/gen-kafka-fixtures.sh scripts/kafka-cluster.sh \
+  scripts/kafka-recreated-topic.sh \
+  scripts/kafka-damaged-batch.sh \
+  scripts/update-surface-snapshots.sh \
+  scripts/s3-lab.sh docker/s3-servers/init/bootstrap.sh \
+  benchmarks/kafka_compare/crash/*.sh benchmarks/aws/*.sh
 
-docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.11.0 \
-  -x -P scripts/live-chaos/scenarios \
-  scripts/live-chaos/lib.sh scripts/live-chaos/run-all.sh \
-  scripts/live-chaos/gen-certs.sh scripts/live-chaos/scenarios/*.sh
+docker run --rm -v "$PWD:/mnt" -w /mnt \
+  koalaman/shellcheck:v0.11.0 -x -P scripts/live-chaos/scenarios \
+  scripts/live-chaos/lib.sh \
+  scripts/live-chaos/run-all.sh \
+  scripts/live-chaos/gen-certs.sh \
+  scripts/live-chaos/install-kafka-client.sh \
+  scripts/live-chaos/scenarios/*.sh \
+  scripts/live-chaos/engine/*.sh \
+  scripts/live-chaos/soak/*.sh \
+  scripts/live-chaos/history/*.sh \
+  scripts/live-chaos/history/reintroduce/*.sh
+
+docker run --rm -v "$PWD:/mnt" -w /mnt \
+  koalaman/shellcheck:v0.11.0 -x -P scripts/dr-drill \
+  scripts/dr-drill/*.sh
 ```
 
 and the bats tests:
@@ -118,10 +138,9 @@ docker run --rm -v "$PWD:/code" -w /code bats/bats:1.13.0 docker/tests/ scripts/
 ```
 
 Chart changes need `helm lint` and a render (`helm template`) of every values
-file in `helm/vtop/ci/` — `default-values.yaml`, `separated-values.yaml`,
-`plaintext-values.yaml` and `replicated-values.yaml`; the Helm jobs in
-`.github/workflows/ci.yml` assert on the rendered output as well as the exit
-code.
+file in `helm/vtop/ci/` (`replicated-kafka-values.yaml` is an overlay: put it on
+top of `replicated-values.yaml` and of `separated-values.yaml`); the Helm jobs in `.github/workflows/ci.yml` assert on
+the rendered output as well as the exit code.
 
 ### Changing a command, flag or metric
 
