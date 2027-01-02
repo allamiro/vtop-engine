@@ -3063,7 +3063,9 @@ two states and six copies of the file, when it is sent a snapshot while it build
 The table takes the state to need five times the memory of its file, which is not known
 either, and gives 16 times the file. In one run of v0.12.17 with three nodes on one machine, the
 node that used the most had a peak of 3.1 GiB, 12 times its snapshot. A node with the data role in the same process needs
-that role's share on top.
+that role's share on top. While a node writes a [backup of the
+metadata](backup-and-recovery.md#take-a-backup-of-the-metadata), which only the leader
+does, it holds about two to two and a half times the file more.
 
 **The Helm chart's default limit is 2 GiB,** so it is used up at about 128 MiB. In the
 separated mode set `deployment.meta.resources`, otherwise `resources`. Copy the whole block

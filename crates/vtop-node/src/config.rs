@@ -1382,6 +1382,19 @@ pub struct MetaNodeConfig {
     /// silent downgrade to unsigned, matching `manifest_mac_key_env`.
     #[serde(default)]
     pub transition_mac_key_env: Option<String>,
+    /// An existing directory for the backups of the metadata, which
+    /// `vtopctl meta backup` asks for. The node that leads writes them, so every
+    /// metadata node needs one. Absent means that a request is refused.
+    #[serde(default)]
+    pub backup_dir: Option<PathBuf>,
+    /// With this many backups in `backup_dir` the next one is refused. The node
+    /// never deletes one.
+    #[serde(default = "default_backup_max_files")]
+    pub backup_max_files: u32,
+    /// The `data_dir` of the data role in the same process, which a co-located
+    /// node fills in. Backups must not lie there either.
+    #[serde(skip)]
+    pub data_role_dir: Option<PathBuf>,
     /// `Option` so a CO-LOCATED wrapper can tell "absent" from "present but
     /// empty": any per-role block, even `{}`, is a config error there, and
     /// detecting it needs field presence to survive deserialization.
@@ -1984,6 +1997,9 @@ fn default_max_peer_connections() -> usize {
 }
 fn default_max_admin_connections() -> usize {
     vtop_meta::transport::DEFAULT_MAX_ADMIN_CONNECTIONS
+}
+fn default_backup_max_files() -> u32 {
+    vtop_meta::storage::backup::DEFAULT_MAX_BACKUP_FILES
 }
 fn default_max_replica_connections() -> usize {
     vtop_meta::transport::DEFAULT_MAX_REPLICA_CONNECTIONS

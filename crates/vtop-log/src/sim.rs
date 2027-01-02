@@ -572,14 +572,14 @@ impl Storage for SimStorage {
                     "no such simulated file",
                 ));
             }
-            (OpenMode::CreateNew, Some(_)) => {
+            (OpenMode::CreateNew | OpenMode::CreateNewPrivate, Some(_)) => {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "simulated file already exists",
                 ));
             }
             (OpenMode::CreateAppend, Some(inode)) => inode,
-            (OpenMode::CreateNew | OpenMode::CreateAppend, None) => {
+            (OpenMode::CreateNew | OpenMode::CreateNewPrivate | OpenMode::CreateAppend, None) => {
                 state.require_dir(path.parent().unwrap_or_else(|| Path::new("/")))?;
                 let inode = state.inodes.len();
                 state.inodes.push(Inode::default());

@@ -76,6 +76,8 @@ pub enum AuditAction {
     ClusterCreateTopic,
     ClusterPropose,
     PromotionAttest,
+    /// A backup of the state, written by the node that leads.
+    ClusterBackup,
     /// Applied records this replica owes and cannot re-derive (#706).
     AuditGap,
 }
@@ -94,6 +96,7 @@ impl AuditAction {
             AuditAction::ClusterCreateTopic => "cluster.create_topic",
             AuditAction::ClusterPropose => "cluster.propose",
             AuditAction::PromotionAttest => "promotion.attest",
+            AuditAction::ClusterBackup => "cluster.backup",
             AuditAction::AuditGap => "audit.gap",
         }
     }

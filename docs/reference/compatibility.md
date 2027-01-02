@@ -538,4 +538,5 @@ table differs from what the registry generates. Edit the registry and run
 | 26 | Metric names and labels | none | D | evolving | a stable subset | unfrozen |
 | 27 | Helm values | the chart `version` | D | evolving | classified at the freeze | unfrozen |
 | 28 | Which grant a data node led under (`led-grant`) | `vtop led-grant` `1` | B | evolving | classified at the freeze | unfrozen |
+| 29 | Description of a metadata backup (the JSON file beside it) | `format` `1`; the backup itself is a metadata snapshot, format 17 | B | evolving | classified at the freeze | unfrozen |
 <!-- inventory:end -->

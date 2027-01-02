@@ -283,7 +283,7 @@ formats:
     enums:
       - file: crates/vtop-observe/src/audit.rs
         name: Action
-        values: &action_values {LedgerReplay: ledger.replay, LedgerPrune: ledger.prune, LedgerMigrate: ledger.migrate, ScrubCursor: scrub.cursor, ClusterInit: cluster.init, ClusterMembership: cluster.membership, ClusterEnableFeatures: cluster.enable_features, ClusterCreateTopic: cluster.create_topic, ClusterPropose: cluster.propose, MetaRaiseTerm: meta.raise_term, NodeRepair: node.repair, NodeReconfigureRange: node.reconfigure_range, PromotionAttest: promotion.attest, AuditGap: audit.gap, SecurityOverride: security.override, NativeSession: native.session}
+        values: &action_values {LedgerReplay: ledger.replay, LedgerPrune: ledger.prune, LedgerMigrate: ledger.migrate, ScrubCursor: scrub.cursor, ClusterInit: cluster.init, ClusterMembership: cluster.membership, ClusterEnableFeatures: cluster.enable_features, ClusterCreateTopic: cluster.create_topic, ClusterPropose: cluster.propose, ClusterBackup: cluster.backup, MetaRaiseTerm: meta.raise_term, NodeRepair: node.repair, NodeReconfigureRange: node.reconfigure_range, PromotionAttest: promotion.attest, AuditGap: audit.gap, SecurityOverride: security.override, NativeSession: native.session}
         unknown: &audit_value "the record is kept as it was written and shown as unknown"
       - {file: crates/vtop-observe/src/audit.rs, name: Outcome, values: &outcome_values {Attempt: attempt, Success: success, Failure: failure, Refused: refused}, unknown: *audit_value}
       - {file: crates/vtop-observe/src/audit.rs, name: Stage, values: &stage_values {Local: local, Client: client, Edge: edge, Applied: applied}, unknown: *audit_value}
@@ -737,6 +737,17 @@ formats:
     state: unfrozen
     constants:
       - {file: crates/vtop-node/src/lease_agent/led_grant.rs, name: LED_GRANT_VERSION, value: '1'}
+
+  - id: 29
+    name: Description of a metadata backup (the JSON file beside it)
+    class: B
+    marker: "`format` `{BACKUP_DESCRIPTION_VERSION}`; the backup itself is a metadata snapshot, format 17"
+    status: evolving
+    at_1_0: classified at the freeze
+    state: unfrozen
+    constants:
+      - {file: crates/vtop-meta/src/storage/backup.rs, name: BACKUP_DESCRIPTION_VERSION, value: '1'}
+    marker_tests: ['crates/vtop-cli/tests/meta_backup.rs::a_backup_is_written_verified_and_a_bad_copy_is_refused']
 
 # Fuzz targets that are not a persisted or wire format's decoder, and why.
 fuzz_other:

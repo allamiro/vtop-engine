@@ -9,7 +9,8 @@
 //! way the peer and admin servers dispatch it, the frames #706 adds included:
 //! the request-id membership request (kind 33), which any client on the admin
 //! port sends, and the audit-tail read (kinds 34 and 35), whose reply an admin
-//! client decodes from whichever node answers.
+//! client decodes from whichever node answers; and the backup request and its
+//! reply (kinds 36 and 37).
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -76,6 +77,8 @@ fn decode_payload(kind: u16, payload: &[u8]) {
         KIND_ADMIN_CLUSTER_CHANGE_REQ => drop(AdminClusterChangeRequest::decode(payload)),
         KIND_ADMIN_READ_AUDIT_TAIL_REQ => drop(AdminReadAuditTailRequest::decode(payload)),
         KIND_ADMIN_READ_AUDIT_TAIL_RESP => check_audit_tail(payload),
+        KIND_ADMIN_BACKUP_REQ => drop(AdminBackupRequest::decode(payload)),
+        KIND_ADMIN_BACKUP_RESP => drop(AdminBackupResponse::decode(payload)),
         _ => {}
     }
 }

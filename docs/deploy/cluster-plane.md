@@ -136,6 +136,9 @@ acknowledged.
   ([below](#when-a-lease-is-not-renewed-in-time)), but that wait does not replace the lock:
   end the old process first.
 
+A backup of the metadata is not a copy of the metadata node's directory:
+[take one with `vtopctl meta backup`](../operate/backup-and-recovery.md#take-a-backup-of-the-metadata).
+
 Do not delete `data.lock`: a node that runs would then no longer be protected by it.
 
 A data node does not depend on one metadata voter, provided its `lease` block

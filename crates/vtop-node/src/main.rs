@@ -9,6 +9,7 @@
 #![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
 
 mod audit;
+mod backup_dir;
 // The load client prints its results, and nothing depends on it going on.
 #[allow(clippy::print_stderr, clippy::print_stdout)]
 mod client;

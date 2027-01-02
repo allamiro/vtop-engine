@@ -4,7 +4,7 @@
 //! admin mTLS endpoint. Secrets stay on disk as PEM paths; the YAML itself
 //! never embeds key material. `raise-term` and `compare-voters` are the
 //! exceptions: they work on the directory of a stopped node, and on what was read
-//! from it.
+//! from it. So is `backup verify`, which reads one file.
 
 use clap::{Args, Subcommand};
 use serde::Deserialize;
@@ -149,6 +149,16 @@ pub enum MetaClusterCommand {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
+    /// Have the metadata leader write a copy of its state into its `backup_dir`.
+    ///
+    /// The copy holds everything up to one log entry, while writes go on. The
+    /// file is on the host of the node that leads, so every metadata node needs
+    /// a `backup_dir`. Nothing is deleted there: when it holds
+    /// `backup_max_files` backups, the next one is refused.
+    ///
+    /// There is NO tested way to restore one yet. Read "The metadata tier" in
+    /// docs/operate/backup-and-recovery.md before you need it.
+    Backup(crate::meta_backup::MetaBackupArgs),
     /// Create a topic and its root range.
     CreateTopic {
         #[command(flatten)]
@@ -987,7 +997,7 @@ pub(crate) fn load_admin_config(path: &Path) -> Result<MetaAdminConfig, String> 
 /// Worth saying at all because it is actionable: an operator pointing at a node
 /// that is never the leader is paying an extra round trip on every command, and
 /// nothing else would tell them.
-fn note_redirects(client: &AdminClient) {
+pub(crate) fn note_redirects(client: &AdminClient) {
     let followed = client.redirects_followed();
     // Not when it was only slow, or another voter answered in its place: then
     // the redirects came from others (#727).
@@ -1306,6 +1316,9 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
         }
         MetaCommand::Cluster(MetaClusterCommand::CompareVoters { files }) => {
             crate::compare_voters::run(&files, json)
+        }
+        MetaCommand::Cluster(MetaClusterCommand::Backup(args)) => {
+            crate::meta_backup::run(args, json).await
         }
         MetaCommand::Cluster(MetaClusterCommand::CreateTopic {
             common,
@@ -2423,7 +2436,7 @@ fn cluster_versions_unreadable(error: &vtop_meta::TransportError) -> String {
 
 /// The client of an audited command. Its record says that nothing was sent when
 /// there is none, for example because the config cannot be read.
-fn open_client(config_path: &Path) -> Result<AdminClient, String> {
+pub(crate) fn open_client(config_path: &Path) -> Result<AdminClient, String> {
     load_admin_config(config_path)
         .and_then(|config| connect(&config))
         .map_err(|error| format!("not sent: {error}"))
@@ -2502,7 +2515,7 @@ pub(crate) async fn propose_and_print_noting(
 /// Whether the endpoint refused the request by its authorization policy:
 /// the refusal crosses the wire as an admin error whose text the server's
 /// `TransportError::Unauthorized` wrote.
-fn is_refusal(error: &vtop_meta::TransportError) -> bool {
+pub(crate) fn is_refusal(error: &vtop_meta::TransportError) -> bool {
     match error {
         vtop_meta::TransportError::Unauthorized(_) => true,
         vtop_meta::TransportError::Protocol(message) => message.starts_with("unauthorized: "),

@@ -21,6 +21,9 @@ pub enum OpenMode {
     ReadWrite,
     /// Read and write; fail if the file already exists.
     CreateNew,
+    /// [`OpenMode::CreateNew`], and only the owner can read the file (mode 0600
+    /// on Unix).
+    CreateNewPrivate,
     /// Read and write; create the file if it is missing, never truncate.
     CreateAppend,
 }
@@ -102,7 +105,10 @@ impl Storage for ReadOnlyStorage {
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Box<dyn StorageFile>> {
         match mode {
             OpenMode::Read => Ok(Box::new(ReadOnlyFile(self.0.open(path, mode)?))),
-            OpenMode::ReadWrite | OpenMode::CreateNew | OpenMode::CreateAppend => read_only(),
+            OpenMode::ReadWrite
+            | OpenMode::CreateNew
+            | OpenMode::CreateNewPrivate
+            | OpenMode::CreateAppend => read_only(),
         }
     }
 
@@ -214,6 +220,13 @@ impl Storage for RealStorage {
             OpenMode::Read => options.read(true),
             OpenMode::ReadWrite => options.read(true).write(true),
             OpenMode::CreateNew => options.read(true).write(true).create_new(true),
+            OpenMode::CreateNewPrivate => {
+                // From the first moment: a mode set after the create leaves a
+                // time in which others can open the file.
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                options.read(true).write(true).create_new(true)
+            }
             OpenMode::CreateAppend => options.read(true).write(true).create(true).truncate(false),
         };
         Ok(Box::new(RealStorageFile(options.open(path)?)))
@@ -294,5 +307,23 @@ mod tests {
             std::os::unix::fs::symlink(&looping, &looping).unwrap();
             assert!(RealStorage.exists(&looping).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_is_new_and_only_its_owner_reads_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        let mut opened = RealStorage.open(&file, OpenMode::CreateNewPrivate).unwrap();
+        opened.write_all(b"a").unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let again = RealStorage.open(&file, OpenMode::CreateNewPrivate);
+        assert_eq!(
+            again.err().map(|error| error.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"a");
     }
 }

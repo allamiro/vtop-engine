@@ -5260,6 +5260,186 @@ async fn a_leader_that_is_cut_off_refuses_no_group_for_good() {
     assert_eq!(consensus.state_size().unwrap().groups_refused, 1);
 }
 
+/// What a backup file holds, and the state in it as a voter would read it.
+fn backed_up(
+    node: &NodeHandle,
+    path: &str,
+) -> (vtop_meta::storage::backup::BackupContents, MetaStorage) {
+    let env = node.sim.env(0);
+    let held = vtop_meta::storage::backup::read_backup(&env, std::path::Path::new(path))
+        .unwrap_or_else(|e| panic!("{path}: {e}"));
+    let dir = std::path::Path::new("/as-a-voter-reads-it");
+    node.sim.create_dir_all(dir);
+    vtop_meta::MetaSnapshots::open_in(&env, dir, CLUSTER)
+        .unwrap()
+        .install(&env.storage.read(std::path::Path::new(path)).unwrap())
+        .unwrap();
+    (held, MetaStorage::open_in(&env, dir, CLUSTER).unwrap())
+}
+
+/// Node `id`, with a directory for backups.
+fn with_backups(node: &NodeHandle, dir: &str) -> vtop_meta::OpenraftConsensus {
+    let consensus =
+        vtop_meta::OpenraftConsensus::new(node.raft.clone()).with_store(node.store.clone());
+    node.sim.create_dir_all(std::path::Path::new(dir));
+    consensus.set_backup_dir(vtop_meta::storage::backup::BackupDir {
+        path: dir.into(),
+        max_files: 16,
+    });
+    consensus
+}
+
+/// The node that leads writes the backup, with everything in it that was
+/// acknowledged before. Every other node names the leader, also one that has a
+/// directory, and one that has none.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_backup_is_written_by_the_leader_and_holds_what_was_acknowledged() {
+    use vtop_meta::{AdminHandler, OpenraftConsensus, TransportError};
+
+    let seed = SEED ^ 0xbac1;
+    let mut cluster = Cluster::boot(seed).await;
+    for number in 1..=3u128 {
+        let command = MetadataCommand::CreateTopic {
+            env: cluster.envelope(),
+            name: format!("topic-{number}"),
+            topic_uuid: Uuid::from_u128(0x100 + number),
+            root_range_uuid: Uuid::from_u128(0x200 + number),
+        };
+        cluster.write(command).await;
+    }
+    let leader = cluster.leader_id();
+    for (id, node) in &cluster.nodes {
+        let bare = OpenraftConsensus::new(node.raft.clone()).with_store(node.store.clone());
+        let answer = bare.backup().await;
+        if *id == leader {
+            match answer {
+                Err(TransportError::Refused(why)) => {
+                    assert!(why.contains("backup_dir"), "{why}");
+                }
+                other => panic!("no directory is configured (seed={seed:#x}): {other:?}"),
+            }
+            continue;
+        }
+        for answer in [answer, with_backups(node, "/backup").backup().await] {
+            match answer {
+                Err(TransportError::NotLeader { leader: named, .. }) => {
+                    assert_eq!(named, Some(MetaNodeId(leader)), "node {id}");
+                }
+                other => panic!("node {id} does not lead (seed={seed:#x}): {other:?}"),
+            }
+        }
+        let env = node.sim.env(0);
+        let files = env.storage.read_dir(std::path::Path::new("/backup"));
+        assert!(files.unwrap().is_empty(), "node {id} wrote a file");
+    }
+
+    let node = &cluster.nodes[&leader];
+    let done = with_backups(node, "/backup").backup().await.unwrap();
+    assert_eq!(done.node_id, MetaNodeId(leader));
+    assert!(
+        done.path.starts_with("/backup/meta-backup-"),
+        "{}",
+        done.path
+    );
+    let (held, read) = backed_up(node, &done.path);
+    assert_eq!(held.last_index, done.last_index);
+    node.store.with_storage(|storage| {
+        assert_eq!(held.last_index, storage.last_applied());
+        assert_eq!(
+            read.state().encode_snapshot().unwrap(),
+            storage.state().encode_snapshot().unwrap(),
+            "another state (seed={seed:#x})"
+        );
+    });
+    assert_eq!(held.cluster_id, CLUSTER);
+    assert_eq!(held.blake3, done.blake3);
+    for number in 1..=3u128 {
+        let topic_uuid = Uuid::from_u128(0x100 + number);
+        assert!(
+            read.state()
+                .record(&MetaKey::Topic { topic_uuid })
+                .is_some(),
+            "topic {number}"
+        );
+    }
+    assert_eq!((held.summary.ranges, done.ranges), (3, 3));
+    assert_eq!(held.membership.voters, [1, 2, 3].map(MetaNodeId));
+}
+
+/// A change of the voters has two steps, and until the second one is done the old
+/// voters count too. A backup in between says so: who reads it must know that
+/// this group needed a majority of both.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_backup_in_the_middle_of_a_membership_change_has_both_sets_of_voters() {
+    use vtop_meta::AdminHandler;
+
+    let seed = SEED ^ 0xbac3;
+    let cluster = Cluster::boot(seed).await;
+    let leader = cluster.leader_id();
+    let node = &cluster.nodes[&leader];
+    let gone = leader % 3 + 1;
+    let stay: BTreeSet<NodeId> = (1..=3).filter(|id| *id != gone).collect();
+    let in_between = async {
+        while node
+            .store
+            .with_storage(|storage| storage.membership().joint_outgoing.is_none())
+        {
+            tokio::task::yield_now().await;
+        }
+    };
+    // Whoever asked for the change is gone before the second step.
+    let first_step = async {
+        tokio::select! {
+            biased;
+            () = in_between => {}
+            done = node.raft.change_membership(stay.clone(), false) => {
+                panic!("it was not seen in between (seed={seed:#x}): {done:?}")
+            }
+        }
+    };
+    settled("the first step", &node.raft, first_step).await;
+
+    let consensus = with_backups(node, "/backup");
+    let done = settled("the backup", &node.raft, consensus.backup())
+        .await
+        .unwrap();
+    let (held, read) = backed_up(node, &done.path);
+    let stay: Vec<_> = stay.into_iter().map(MetaNodeId).collect();
+    assert_eq!(held.membership.voters, stay);
+    assert_eq!(
+        held.membership.joint_outgoing,
+        Some([1, 2, 3].map(MetaNodeId).to_vec())
+    );
+    assert_eq!(read.membership(), &held.membership);
+}
+
+/// A leader that was cut off may have been replaced. It does not call what it
+/// has the state of now, and writes nothing.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_leader_that_is_cut_off_writes_no_backup() {
+    use vtop_meta::{AdminHandler, TransportError};
+
+    let seed = SEED ^ 0xbac2;
+    let cluster = Cluster::boot(seed).await;
+    let leader = cluster.leader_id();
+    let node = &cluster.nodes[&leader];
+    let consensus = with_backups(node, "/backup");
+    cluster.router.isolate(leader);
+    assert_eq!(cluster.state_of(leader), ServerState::Leader);
+    match settled("the backup", &node.raft, consensus.backup()).await {
+        Err(TransportError::Refused(why)) => {
+            assert!(why.contains("no backup was written"), "{why}");
+        }
+        other => panic!("a backup without a majority (seed={seed:#x}): {other:?}"),
+    }
+    let env = node.sim.env(0);
+    let files = env.storage.read_dir(std::path::Path::new("/backup"));
+    assert!(files.unwrap().is_empty());
+
+    cluster.router.heal(leader);
+    consensus.backup().await.unwrap();
+}
+
 /// A leader that has not applied the entries of the term before cannot tell a
 /// new group from one that is in them. It says "try again" instead of an answer
 /// that is final for the client.

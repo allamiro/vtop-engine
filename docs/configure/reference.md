@@ -414,6 +414,20 @@ dashes.
   `logs-{tenant}`, the tenants `acme_eu` and `acme.eu` share one bucket. The
   engine warns at the start when two configured tenants can.
 
+## Metadata node: backups
+
+These two keys are not in `config.yaml`. They belong to the config of a metadata node
+(`vtop-node meta`), or to the `meta` part of a node with both roles, from v0.14.0. Such a
+config refuses unknown keys, so an older node does not start with them.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `backup_dir` | — | The directory into which this node writes a copy of the metadata when it leads and `vtopctl meta backup` asks for one. An absolute path of a directory that exists; the node does not create it, and starts with a warning if it is missing. It must not be in `data_dir`, nor contain it, nor so with the `data_dir` of the data role on a node with both: the node refuses to start. If it gives no answer within five seconds, the node starts and refuses backups until it does. Unset, each request is refused. The path comes from here only; a request cannot name one. |
+| `backup_max_files` | `16` | With this many backups in `backup_dir`, unfinished ones counted, the next one is refused. The node never deletes one. At least 1. |
+
+How to take, check and keep them is in
+[Take a backup of the metadata](../operate/backup-and-recovery.md#take-a-backup-of-the-metadata).
+
 ## Environment variables
 
 Secrets and deployment overrides come from the environment; the list is on

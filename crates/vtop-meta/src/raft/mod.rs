@@ -40,6 +40,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod audit_delivery;
+mod backups;
 pub mod compare_voters;
 pub mod consensus;
 pub mod convert;
