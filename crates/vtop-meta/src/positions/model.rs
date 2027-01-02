@@ -7,8 +7,9 @@
 //! of the others. A replica that is down is one that does not answer.
 //!
 //! What metadata keeps, and how a candidate's log compares with it, is computed by
-//! the code that ships ([`RangeReplicaPositionsRecord::after_renewal`] and
-//! [`RangeReplicaPositionsRecord::standing_of`]). What the leader reports and what
+//! the code that ships ([`RangeReplicaPositionsRecord::after_renewal`],
+//! [`RangeReplicaPositionsRecord::standing_of`] and
+//! [`RangeReplicaPositionsRecord::agrees_with`]). What the leader reports and what
 //! the candidate does with the answers is written here as rules, and each
 //! rule can be left out. With all of them, the only acknowledged record that a
 //! leader lacks is one of the known gap: a replica's disk went back over a
@@ -165,12 +166,21 @@ impl Log {
             || (self.len >= place.offset && (!rules.epoch_is_compared || !self.is_another(place)))
     }
 
+    fn epoch_of(&self, offset: u64) -> Option<u64> {
+        let record = self.held().get(offset as usize);
+        record.map(|record| u64::from(record.filed))
+    }
+
+    /// Whether its history may make others discard records, by the code that ships. A
+    /// replica without one sends none.
+    fn agrees(&self, kept: &RangeReplicaPositionsRecord) -> bool {
+        let epoch_of = |offset: u64| self.epoch_of(offset);
+        self.has_no_history() || kept.agrees_with(u64::from(self.len), &epoch_of)
+    }
+
     /// How it compares with what metadata has, by the code that ships.
     fn standing(&self, kept: &RangeReplicaPositionsRecord) -> Standing {
-        let epoch_of = |offset: u64| {
-            let record = self.held().get(offset as usize);
-            record.map(|record| u64::from(record.filed))
-        };
+        let epoch_of = |offset: u64| self.epoch_of(offset);
         let history: Option<EpochOf<'_>> = match self.has_no_history() {
             true => None,
             false => Some(&epoch_of),
@@ -307,9 +317,10 @@ struct Rules {
     /// the leader that stated it had inherited the record, leads only once every
     /// replica has answered, or under an attestation.
     another_name_waits: bool,
-    /// Nobody gives a record up for a candidate that what metadata has speaks against,
-    /// unless an operator's word makes it lead.
+    /// Nobody gives a record up for a candidate that what metadata has speaks against.
     it_agrees_before_others_cut: bool,
+    /// Nor because an operator named it, before the answers let it lead.
+    it_leads_before_others_cut: bool,
     /// It waits also if it has the same bytes at the mark.
     the_same_bytes_are_no_proof: bool,
     /// A replica without a history that is promoted under a plain attestation
@@ -338,6 +349,7 @@ impl Rules {
         larger_is_kept: true,
         another_name_waits: true,
         it_agrees_before_others_cut: true,
+        it_leads_before_others_cut: true,
         the_same_bytes_are_no_proof: true,
         attested_epochs_are_forgotten: true,
         a_history_keeps_the_epochs: true,
@@ -358,6 +370,8 @@ struct Bounds {
     with_memory: bool,
     /// An operator attests promotions and accepts losses.
     operator: bool,
+    /// And attests the log of a replica that lacks acknowledged records.
+    operator_errs: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -514,8 +528,33 @@ fn after_renewal(
 }
 
 /// The world after `candidate` asked the replicas in `voters`, and whether it
-/// leads.
+/// leads. Its first fence carries its history if nothing that metadata has speaks
+/// against it. If something does, the history goes out with a second one, once the
+/// answers to the first let it lead: under an operator's word.
 fn elect(world: &World, candidate: u8, voters: u8, rules: Rules, bounds: Bounds) -> (World, bool) {
+    let own = world.logs[usize::from(candidate)];
+    let agrees = recorded(world, bounds).is_none_or(|kept| own.agrees(&kept));
+    let is_named = world.attested.is_some_and(|made| made.node == candidate);
+    let may_cut = agrees
+        || !rules.it_agrees_before_others_cut
+        || (is_named && !rules.it_leads_before_others_cut);
+    let (after, leads) = fence(world, candidate, voters, rules, bounds, may_cut);
+    match leads && !may_cut {
+        true => fence(world, candidate, voters, rules, bounds, true),
+        false => (after, leads),
+    }
+}
+
+/// One fence of `candidate`, and what comes of the answers. `may_cut`: it carries the
+/// history.
+fn fence(
+    world: &World,
+    candidate: u8,
+    voters: u8,
+    rules: Rules,
+    bounds: Bounds,
+    may_cut: bool,
+) -> (World, bool) {
     let mut world = *world;
     world.grants[usize::from(world.epoch)] = candidate;
     world.epoch += 1;
@@ -543,15 +582,9 @@ fn elect(world: &World, candidate: u8, voters: u8, rules: Rules, bounds: Bounds)
     // The fence: a replica gives up what the candidate's history overrules, and
     // one whose own history is the newer one answers without proof.
     // Without a history on either side nothing is proven, and an attestation is
-    // what makes up for it. A candidate that does not agree with what metadata has
-    // sends no history, so it changes nothing, and who differs from it is not proven.
+    // what makes up for it. A fence without a history changes nothing, and who differs
+    // from the candidate is not proven.
     let standing = recorded(&world, bounds).map(|kept| own.standing(&kept));
-    let may_cut = !rules.it_agrees_before_others_cut
-        || match standing {
-            None | Some(Standing::HoldsTheMark) => true,
-            Some(Standing::AnotherName(_)) => attested.is_some(),
-            Some(_) => accepted,
-        };
     let mut answers: Vec<(u8, u8, bool)> = Vec::new();
     for voter in &asked {
         let theirs = world.logs[usize::from(*voter)];
@@ -715,7 +748,7 @@ fn attest(world: &World, bounds: Bounds, steps: &mut Vec<(Step, World)>) {
     for node in 0..bounds.replicas {
         steps.push((Step::AcceptLoss(node), with(node, Some(world.kept.mark))));
         let holds = world.logs[usize::from(node)].common(&world.acknowledged);
-        if holds == world.acknowledged.len {
+        if holds == world.acknowledged.len || bounds.operator_errs {
             steps.push((Step::Attest(node), with(node, None)));
         }
     }
@@ -1063,6 +1096,7 @@ const THREE: Bounds = Bounds {
     depth: 9,
     with_memory: false,
     operator: false,
+    operator_errs: false,
 };
 
 /// Three empty replicas, the first of them elected.
@@ -1600,6 +1634,72 @@ fn a_candidate_that_lacks_a_record_makes_nobody_else_give_it_up() {
         expect_without(what, start, rules, bounds, Wrong::OnNoDisk);
         expect_only_the_gap_from_an_old_copy(what, start, Rules::ALL, bounds);
     }
+}
+
+/// The same from one step earlier: node 0 leads epoch 3, node 2 still has the record of
+/// epoch 2, and nobody was told that the second record of node 0 is safe. So it takes one
+/// more election before it can be, and the search finds that itself. The bound is what
+/// these steps need, and says nothing of longer orders.
+#[test]
+fn the_same_from_before_the_record_was_acknowledged() {
+    let mut start = from_a_record_that_lost(Log::of(&[1, 1]), 3);
+    start.acknowledged = Log::of(&[1]);
+    start.logs[2] = Log::of(&[1, 2]);
+    start.leader = Some(Leader {
+        began_at: 2,
+        rival: 2,
+        ..Leader::default()
+    });
+    let bounds = Bounds {
+        epochs: 5,
+        depth: 8,
+        ..THREE
+    };
+    let what = "it agrees before the others cut";
+    expect_only_the_gap_from_an_old_copy(what, start, Rules::ALL, bounds);
+    let rules = Rules {
+        it_agrees_before_others_cut: false,
+        ..Rules::ALL
+    };
+    expect_without(what, start, rules, bounds, Wrong::OnNoDisk);
+}
+
+/// An operator attests the log of the replica that went back, by mistake. It ends below
+/// the mark, so it does not lead. If the others give their records up for it before that
+/// is found, nobody has them any more.
+#[test]
+fn a_wrong_word_of_an_operator_takes_no_record_from_another_replica() {
+    let acknowledged = Log::of(&[1, 1, 1]);
+    let mut start = from_a_record_that_lost(acknowledged, 4);
+    start.leader = None;
+    start.kept.mark = place(3, 1);
+    start.kept.positions = [
+        place(3, 1),
+        place(0, 0),
+        place(3, 1),
+        place(0, 0),
+        place(0, 0),
+    ];
+    let bounds = Bounds {
+        log: 3,
+        epochs: 5,
+        depth: 4,
+        operator: true,
+        operator_errs: true,
+        ..THREE
+    };
+    let found = search(start, Rules::ALL, bounds);
+    assert!(
+        !found.kinds().contains(&Wrong::OnNoDisk),
+        "{:?}",
+        found.wrong
+    );
+    let rules = Rules {
+        it_leads_before_others_cut: false,
+        ..Rules::ALL
+    };
+    let what = "it leads before the others cut";
+    expect_without(what, start, rules, bounds, Wrong::OnNoDisk);
 }
 
 /// What it costs that an epoch is unknown. The offset alone is left, and an old
