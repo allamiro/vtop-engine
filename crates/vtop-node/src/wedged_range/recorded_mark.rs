@@ -647,6 +647,8 @@ async fn an_accepted_loss_needs_a_second_replica_and_an_empty_one_will_do() {
     }
     cluster.kill_and_replace_the_disk(B).await;
     cluster.start(C);
+    // Not while A still holds the lease.
+    tokio::time::sleep(2 * lease).await;
     cluster.accept_the_loss(C);
     tokio::time::sleep(20 * lease).await;
     assert_eq!(cluster.led.lock().unwrap().last(), Some(&led), "C is alone");
@@ -660,4 +662,43 @@ async fn an_accepted_loss_needs_a_second_replica_and_an_empty_one_will_do() {
     tokio::time::sleep(2 * CONFIG.poll_interval).await;
     cluster.send(next, B, 0..SHARED);
     assert_eq!(cluster.replica(B).next_offset(), SHARED);
+}
+
+/// C holds every acknowledged record. B's disk was put back from a copy made before the
+/// last ones, and A's disk is new. C waits, because neither of their answers counts. No
+/// loss has to be accepted for it: an operator who attests its log is enough, and so it
+/// is when only one of the others can answer.
+#[tokio::test(start_paused = true)]
+async fn a_holder_beside_disks_that_went_back_leads_under_a_plain_attestation() {
+    for answering in [&[A, B][..], &[A], &[B]] {
+        let _clock = virtual_clock::follow();
+        let lease = CONFIG.lease_duration;
+        let mut cluster = Cluster::new();
+        let led = cluster.led_first_by(A).await;
+        for node in [A, B, C] {
+            cluster.send(led, node, 0..SHARED);
+        }
+        let older_copy = cluster.disks[B].snapshot();
+        for node in [A, B, C] {
+            cluster.send(led, node, SHARED..RECORDS);
+        }
+        cluster.report(led, led.fencing_epoch, &[B, C]);
+        cluster.kill_and_replace_the_disk(A).await;
+        cluster.kill(B).await;
+        cluster.disks[B] = SimStorage::new();
+        cluster.disks[B].restore(&older_copy);
+        for node in answering {
+            cluster.start(*node);
+        }
+        cluster.waits_for_long(led, C).await;
+
+        cluster.attest(C);
+        let next = cluster
+            .leader_after(led.fencing_epoch, 8 * lease)
+            .await
+            .expect("C has the records and the operator's word");
+        assert_eq!(next.node, C, "{answering:?}");
+        assert_eq!(next.committed_offset, Some(RECORDS));
+        assert_eq!(cluster.replica(C).next_offset(), RECORDS);
+    }
 }

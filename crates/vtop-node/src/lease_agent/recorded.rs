@@ -14,11 +14,13 @@
 //! that went back can show that of an acknowledged record: this node once wrote
 //! another one there, under a newer epoch, which nobody else has. The last copy would
 //! be gone before this node finds out that it lacks it, and then the others would
-//! agree. So where anything that was recorded speaks against this node, its fence
-//! carries no history, and nobody discards a record for it
-//! ([`Promoter::may_cut_others`]). It sends the history when it leads all the same: a
-//! majority agrees with it as the logs are, or an operator chose its log
-//! ([`Promoter::ask_as_leader`]).
+//! agree. So where anything that was recorded speaks against this node, or it ends
+//! below the last boundary that was published, its fence carries no history, and nobody
+//! discards a record for it ([`Promoter::may_cut_others`]). It sends the history to
+//! those that answered, once their answers let it lead as the logs are: because a
+//! majority agrees with it, or under the word of an operator, who may have named the
+//! wrong replica ([`Promoter::ask_as_leader`]). So a replica that answers and holds more
+//! is not cut for an accepted loss either.
 //!
 //! What speaks against it:
 //!
@@ -93,6 +95,9 @@ pub(super) struct Recorded {
     /// The epoch it was read for, after this node was granted it.
     as_of: u64,
     pub(super) positions: Option<RangeReplicaPositionsRecord>,
+    /// The last boundary that was published, as it was read with them. The floor is
+    /// read after the fence, and is no lower.
+    boundary: Option<u64>,
     standing: Option<Standing>,
     /// Where this node's log ended when it was compared.
     own_end: u64,
@@ -104,10 +109,15 @@ pub(super) struct Recorded {
 }
 
 impl Recorded {
-    pub(super) fn read_for(epoch: u64, positions: Option<RangeReplicaPositionsRecord>) -> Self {
+    pub(super) fn read_for(
+        epoch: u64,
+        positions: Option<RangeReplicaPositionsRecord>,
+        boundary: Option<u64>,
+    ) -> Self {
         Self {
             as_of: epoch,
             positions,
+            boundary,
             ..Self::default()
         }
     }
@@ -218,9 +228,9 @@ impl Promoter {
         if self.recorded.is_of(fencing_epoch) {
             return true;
         }
-        match self.read_what_is_recorded(source).await {
-            Ok(positions) => {
-                self.recorded = Recorded::read_for(fencing_epoch, positions);
+        match self.read_what_is_recorded(source, fencing_epoch).await {
+            Ok(recorded) => {
+                self.recorded = recorded;
                 true
             }
             Err(error) => {
@@ -245,17 +255,30 @@ impl Promoter {
     async fn read_what_is_recorded(
         &self,
         source: Arc<dyn FloorSource>,
-    ) -> Result<Option<RangeReplicaPositionsRecord>, String> {
-        let read = self.within_round(source.read_positions()).await;
-        read.unwrap_or_else(|| Err("the round's budget ran out".to_owned()))
+        epoch: u64,
+    ) -> Result<Recorded, String> {
+        // At the same time, so that the fence waits for one answer, not for two.
+        let both =
+            async { tokio::try_join!(source.read_positions(), source.read_last_boundary(epoch)) };
+        let read = self.within_round(both).await;
+        let (positions, boundary) = read.ok_or("the round's budget ran out")??;
+        Ok(Recorded::read_for(epoch, positions, boundary))
     }
 
     /// Whether the others may discard records by this node's history at `epoch`, where
-    /// its log ends at `log_end`: not if anything that was recorded speaks against it,
-    /// or has not been read for that epoch. A node without a history sends none.
+    /// its log ends at `log_end`: not if it ends below a boundary that was published, or
+    /// anything that was recorded speaks against it, or that has not been read for that
+    /// epoch. A node without a history sends none.
     pub(super) fn may_cut_others(&self, epoch: u64, log_end: u64, history: &[EpochStart]) -> bool {
         if self.floor.is_none() || history.is_empty() {
             return true;
+        }
+        // Both are from before the fence, so a boundary may be higher, but not lower. An
+        // operator may have accepted since that the records up to an older one are lost.
+        // Then this node asks once more, and nothing else comes of it.
+        let published = self.published_floor.max(self.recorded.boundary);
+        if published.is_some_and(|published| log_end < published) {
+            return false;
         }
         let epoch_of = |offset: u64| epoch_in(history, offset);
         self.recorded.is_of(epoch)

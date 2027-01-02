@@ -35,10 +35,17 @@ impl QuorumProbe for WithOwnHistory {
         fencing_epoch: u64,
         _budget: Option<Duration>,
         may_cut: MayCut<'_>,
+        only: Option<&[Uuid]>,
     ) -> Vec<crate::promotion::ReplicaProbe> {
         let may_cut = may_cut(self.own_end().unwrap(), &self.1);
         self.0.cuts.lock().unwrap().push(may_cut);
-        self.0.probe(fencing_epoch).await
+        let mut answers = self.0.probe(fencing_epoch).await;
+        answers.retain(|answer| {
+            only.is_none_or(|only| answer.node_id == ME || only.contains(&answer.node_id))
+        });
+        let others = answers.iter().filter(|answer| answer.node_id != ME);
+        self.0.sent_to.lock().unwrap().push(others.count());
+        answers
     }
     fn replication_factor(&self) -> usize {
         self.0.replication_factor()
@@ -432,8 +439,32 @@ async fn nobody_discards_a_record_for_a_node_that_lacks_one() {
 
         metadata.attest(ME, Some(mark));
         metadata.lease(4, ME);
+        fixed.sent_to.lock().unwrap().clear();
         assert!(candidate.ensure(4).await, "{case}");
         assert_eq!(cuts(&fixed), [false, true], "{case}: accepted");
+        // Replica 3 did not answer, and nobody waits for it twice.
+        assert_eq!(*fixed.sent_to.lock().unwrap(), [2, 1], "{case}");
+    }
+}
+
+/// A promotion published a boundary above the mark, and nobody reported since. A node
+/// that ends below the boundary cannot lead, and its history may be that of a disk that
+/// went back. The floor is read after the fence, so the last boundary is read before.
+#[tokio::test]
+async fn nobody_discards_a_record_for_a_node_below_a_published_boundary() {
+    for (end, cuts_others) in [(45, false), (50, true)] {
+        let third = Uuid::from_u128(3);
+        let metadata = reported(place(40, 1), 1, &[2]);
+        metadata.lease(2, third);
+        metadata.establish(2, third, 50);
+        // One that did not come about has no boundary.
+        metadata.lease(3, Uuid::from_u128(2));
+        let answers = vec![at(1, Some(end)), at(2, Some(45)), at(3, None)];
+        let (mut candidate, _, fixed) = candidate(4, &metadata, &[(1, 0)], answers);
+        assert_eq!(candidate.ensure(4).await, cuts_others);
+        assert_eq!(cuts(&fixed), [cuts_others], "it ends at {end}");
+        // Whoever led, the next election reads everything again.
+        assert_eq!(candidate.recorded.mark().is_none(), cuts_others);
     }
 }
 
@@ -572,7 +603,7 @@ async fn what_was_recorded_before_a_long_leadership_is_forgotten() {
     )
     .unwrap();
     agent.promoter.published_floor = Some(50);
-    agent.promoter.recorded = recorded::Recorded::read_for(2, positions);
+    agent.promoter.recorded = recorded::Recorded::read_for(2, positions, None);
     for (leases, floor) in [(0, Some(50)), (2, Some(50)), (2, None)] {
         tokio::time::advance(leases * config.lease_duration).await;
         agent.forget_refusals_under_a_leader(3);

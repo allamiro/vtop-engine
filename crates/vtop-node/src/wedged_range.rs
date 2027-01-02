@@ -478,15 +478,27 @@ impl Plane {
         members.filter(move |node| *node != self.me)
     }
 
+    fn asked<'a>(&'a self, only: Option<&'a [Uuid]>) -> impl Iterator<Item = usize> + 'a {
+        let is_asked = move |node: &usize| only.is_none_or(|only| only.contains(&node_id(*node)));
+        self.peers().filter(is_asked)
+    }
+
     /// What asking a replica that is down costs.
-    async fn wait_for_the_lost(&self, budget: Duration) {
-        let lost = self.peers().any(|node| up(&self.replicas, node).is_none());
+    async fn wait_for_the_lost(&self, budget: Duration, only: Option<&[Uuid]>) {
+        let lost = self
+            .asked(only)
+            .any(|node| up(&self.replicas, node).is_none());
         if lost && self.hosts_drop.load(Ordering::SeqCst) {
             tokio::time::sleep(budget).await;
         }
     }
 
-    fn fence_all(&self, fencing_epoch: u64, may_cut: MayCut<'_>) -> Vec<ReplicaProbe> {
+    fn fence_all(
+        &self,
+        fencing_epoch: u64,
+        may_cut: MayCut<'_>,
+        only: Option<&[Uuid]>,
+    ) -> Vec<ReplicaProbe> {
         let absent = |node: usize, holds: Option<u64>| ReplicaProbe {
             node_id: node_id(node),
             local_committed_offset: None,
@@ -533,7 +545,7 @@ impl Plane {
         }];
         let may_cut = vote.is_some_and(|log_end| may_cut(log_end, &history));
         let sent: &[EpochStart] = if may_cut { &history } else { &[] };
-        for node in self.peers() {
+        for node in self.asked(only) {
             let fenced = up(&self.replicas, node)
                 .map(|replica| replica.fence_sent_by(Some(node_id(self.me)), fencing_epoch, sent));
             if let Some(Ok(outcome)) = &fenced {
@@ -564,7 +576,7 @@ impl Plane {
 #[async_trait::async_trait]
 impl QuorumProbe for Plane {
     async fn probe(&self, fencing_epoch: u64) -> Vec<ReplicaProbe> {
-        self.fence_all(fencing_epoch, &|_, _| true)
+        self.fence_all(fencing_epoch, &|_, _| true, None)
     }
 
     fn histories(&self, _fencing_epoch: u64) -> Vec<FencedHistory> {
@@ -576,10 +588,11 @@ impl QuorumProbe for Plane {
         fencing_epoch: u64,
         budget: Option<Duration>,
         may_cut: MayCut<'_>,
+        only: Option<&[Uuid]>,
     ) -> Vec<ReplicaProbe> {
-        let answers = self.fence_all(fencing_epoch, may_cut);
+        let answers = self.fence_all(fencing_epoch, may_cut, only);
         if let Some(budget) = budget {
-            self.wait_for_the_lost(budget).await;
+            self.wait_for_the_lost(budget, only).await;
         }
         answers
     }
@@ -652,7 +665,8 @@ impl QuorumProbe for Plane {
         }
         // Those that are up are heard all the same. As in the real probe.
         if !is_enough {
-            self.wait_for_the_lost(budget.unwrap_or_default()).await;
+            self.wait_for_the_lost(budget.unwrap_or_default(), None)
+                .await;
         }
         answers
     }
@@ -702,7 +716,10 @@ impl QuorumProbe for Plane {
         // and what comes after it is not seen: as in the real probe.
         match known.and_then(|known| peeked.iter().position(|peek| known.is_news(peek))) {
             Some(news) => peeked.truncate(news + 1),
-            None => self.wait_for_the_lost(budget.unwrap_or_default()).await,
+            None => {
+                self.wait_for_the_lost(budget.unwrap_or_default(), None)
+                    .await
+            }
         }
         peeked
     }
