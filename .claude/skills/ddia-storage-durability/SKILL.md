@@ -11,7 +11,9 @@ Book lens: chapter 3 (storage engines: log-structured vs B-tree, write amplifica
 
 - `vtop-log`: `segment.rs` (active segment, index rebuild), `segment_set.rs` (roll, retention, reconfigure), `catalog.rs` (startup catalog, quarantine), `codec.rs`/`codec_v2.rs`, `proof.rs`, `transfer.rs` (verified replica transfer), `*_intent.rs` (truncate/retention intents), `env.rs` + `sim.rs` (storage seam + deterministic simulator).
 - `vtop-meta/src/storage`: hard state, chunked checksummed raft log, atomic snapshots, applied/purged cursors.
-- `vtop-state`: batch ledger behind the `StateStore` trait.
+- `vtop-broker`: the journals beside a segment log (epoch history, producer epochs, committed floor, kept dispute). They are durable state with the same rules; a marker of one must not be trusted over what the log holds.
+- `vtop-state`: batch ledger behind the `StateStore` trait (`pg_store.rs`, `fence.rs`, `deadline.rs`).
+- Disaster recovery: `docs/operate/disaster-recovery.md`, `scripts/dr-drill/`, `scripts/restore-from-bucket.py` (brings back source data, not the ledger's history).
 - Research docs: `docs/WRITE_AMP_PROOF_OVERHEAD.md`, `docs/FETCH_IO_RESEARCH.md`.
 
 ## Durability rules
@@ -29,8 +31,8 @@ Book lens: chapter 3 (storage engines: log-structured vs B-tree, write amplifica
 
 - **Write amplification and group commit.** `group_commit.rs` shares one durability barrier across producers; ask what latency/throughput the batching window trades and whether ack still follows the shared barrier.
 - **Log vs B-tree.** Sequential appends are cheap and recovery is a scan; random-update structures need a WAL anyway. Don't add in-place updates to segment files.
-- **Background reclaimers need backpressure signals.** Retention, compaction, tier copy and repair each need a backlog metric and an alert; state what happens when one cannot keep up (default: nothing throttles writes and the disk fills). A retention pass that is blocked (floor) or failing must be observable — not silently `eprintln!`.
-- **Retention vs slow consumers.** A log is a bounded buffer; a consumer whose cursor falls below the retention floor loses data, and only that consumer. State whether group cursors are consulted; export per-group lag and time-to-eviction and alert on it. Do not protect a slow consumer by growing the log without bound.
+- **Background reclaimers need backpressure signals.** Retention, compaction, tier copy and repair each need a backlog metric and an alert; state what happens when one cannot keep up (default: nothing throttles writes and the disk fills). `vtop_broker_retention_blocked` and the failed-pass metric show a retention pass that is held or failing; a new reclaimer needs the same pair.
+- **Retention vs slow consumers.** A log is a bounded buffer; a consumer whose cursor falls below the retention floor loses data, and only that consumer. State whether group cursors are consulted. Per-group lag and time to eviction are no metrics of their own: they are derived by joining `vtop_meta_group_cursor_offset` (the metadata leader) with `vtop_broker_log_start_offset` (`docs/NODE_OBSERVABILITY.md`). Do not protect a slow consumer by growing the log without bound.
 - **In-memory state has a cardinality bound.** For every map (producer windows, sequence maps, metadata KV) state what bounds it, what evicts, and the restart cost as a function of retained bytes and key count. Sealed-segment open that re-hashes every byte makes restart O(retained data).
 - **Verify/repair/transfer reads are analytics-shaped.** Throttle or isolate them from the produce path and measure foreground p99 while they run. Opening an artifact for audit must not mutate it (no sidecar rewrites on a read-only mount).
 - **Count durability barriers per ack** (data fsync, sidecar fsync, dir fsync), not only bytes written.
@@ -43,7 +45,7 @@ If a change makes two engines (HA) touch the same batch row: lost updates, write
 - **Lost update:** any read-validate-write on a batch row loses a concurrent change unless the write is conditional on what was read (`UPDATE ... WHERE state = $expected`, check rows affected, re-read on zero). Check both backends — conditional on one is not conditional on the other. A serialization-failure retry must repeat the whole read-validate-write.
 - **Write skew / phantoms** need a multi-row invariant ("no two live batches cover one byte range of a path", "progress equals a contiguous verified prefix"). Row CAS cannot protect these: use a unique constraint, a lock row per source, a single writer per source, or SERIALIZABLE with retry — and name which one holds.
 - "Single engine per store" (instance lock) is the repo's serial-execution isolation. List every path that bypasses it (shared Postgres across hosts, duplicate engine names).
-- **A lease column is a lock with a timeout, not a fence.** Add a claim generation to every later UPDATE of a claimed row.
+- **A lease column is a lock with a timeout, not a fence.** The claim generation (`claim_gen`) is that fence: keep it in the `WHERE` of every UPDATE of a claimed row.
 - **The ledger is authoritative for commit state; the manifests are not a substitute.** A manifest is written at `MANIFEST_UPLOADED` and never restamped, so it cannot say whether its batch was later `VERIFIED` or `SOURCE_COMMITTED` — only the ledger holds that, and recovery depends on it. Do not describe the ledger as rebuildable from manifests, and do not expect the object store to reveal a rollback: a ledger rolled back from `SOURCE_COMMITTED` to `VERIFIED` (a Postgres failover) leaves the same objects and manifests, so a reconciliation of rows against the store accepts both states. What detects it is an anchor *outside* the ledger — the source's own committed position, compared with the ledger's last committed range — together with the store reconciliation for the opposite failure (objects with no row). Today only Kafka has such an anchor (the consumer group's committed offset lives on the broker). A file or spool cursor is **not** one: `Engine::recover` rebuilds it from the same ledger (`max_committed_end_bytes` / `committed_cursors`), so a rolled-back ledger rolls the cursor back with it; file and spool sources need a separately durable checkpoint, or another audit, before this can be detected. See the completeness audit in `vtop-commit-rule-review`.
 
 ## Checklist
@@ -53,4 +55,5 @@ If a change makes two engines (HA) touch the same batch row: lost updates, write
 - [ ] Is every size read from disk bounded before allocation?
 - [ ] Does recovery report (RecoveryReport / quarantine) what it dropped?
 - [ ] Is any new on-disk field versioned? See `ddia-encoding-evolution`.
-- [ ] Is there a regression test in `crates/vtop-log/tests/` (`sim_crash_sweep.rs`, `startup_crash_matrix.rs`) that fails on the old code?
+- [ ] Does a marker, sidecar or cached length promise more than the data behind it, if only one of the two reached the disk?
+- [ ] Is there a crash test that fails on the old code: `crates/vtop-log/tests/` (`sim_crash_sweep.rs`, `startup_crash_matrix.rs`), the broker's crash sweeps, `crates/vtop-meta/tests/storage_crash_sweep.rs`, `crates/vtop-node/src/promotion_crash_sweep.rs`, `crates/vtop-cli/tests/ledger_power_loss.rs`?
