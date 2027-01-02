@@ -55,6 +55,8 @@ fn second_restart(sim: &SimStorage, leader: &Leader) -> MetaRaftStore {
     drop(open(&env, "the first restart"));
     let mut storage = MetaStorage::open_with(&env, FOLLOWER, CLUSTER, config()).unwrap();
     let entries: Vec<_> = (COVERED + 1..=COVERED_NEXT).map(stored).collect();
+    // The vote that came with them.
+    storage.save_hard_state(vote_of(LATER_TERM, 2, true)).unwrap();
     storage.append(&entries).unwrap();
     storage.apply_through(COVERED_NEXT).unwrap();
     drop(storage);
@@ -97,6 +99,9 @@ async fn follows_what_the_node_does_at_its_second_restart() {
     };
     tokio::time::sleep(Duration::from_secs(2)).await;
     let before = network.before.lock().unwrap().clone();
+    if let Ok(raft) = &raft {
+        println!("FOLLOWS {:?}", raft.metrics().borrow());
+    }
     println!("FOLLOWS elected: {elected}, sent before the first entry: {before:?}");
     if cfg!(debug_assertions) {
         assert!(before.is_empty(), "a debug build goes on");
