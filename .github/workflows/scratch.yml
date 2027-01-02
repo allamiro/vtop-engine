@@ -1,0 +1,81 @@
+# Proof for try/both-41 (#727). This file and .github/scratch are not for main.
+name: scratch
+
+on:
+  push:
+    branches: [try/both-41]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  DEPS: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+
+jobs:
+  live:
+    name: scenario 41 (${{ matrix.turn }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        scenarios: ["41"]
+        turn: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: debug-binaries
+      - name: Enable and verify unprivileged namespaces
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || \
+            echo "note: sysctl unavailable on this image; relying on the probe"
+          unshare -rm bash -c 'mount -t tmpfs -o size=1m tmpfs /mnt && echo "mount namespaces OK"'
+      - name: Install a stock Kafka client
+        run: scripts/live-chaos/install-kafka-client.sh
+      - name: Build harness binaries
+        run: |
+          cargo build -p vtop-node --bin vtop-node --locked
+          cargo build -p vtop-cli --no-default-features --bin vtopctl --locked
+      - name: Run the scenarios
+        env:
+          CHAOS_PROFILE: debug
+          CHAOS_SCENARIOS: ${{ matrix.scenarios }}
+          CHAOS_KAFKA_IMAGE: apache/kafka@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+        run: |
+          set -euo pipefail
+          for n in 1 2; do
+            CHAOS_WORKDIR="$RUNNER_TEMP/chaos/$n" scripts/live-chaos/run-all.sh
+          done
+          export CHAOS_WORKDIR="$RUNNER_TEMP/chaos/1"
+          echo "== refusals, and replicas called behind"
+          wrong=0
+          for run in "$CHAOS_WORKDIR"/*/; do
+            refused=$({ grep -rh "refusing promotion" "$run" || true; } | wc -l)
+            behind=$({ grep -rhE "holds less than it confirmed|replicas in behind hold" "$run" || true; } | wc -l)
+            echo "$(basename "$run"): $refused refusals logged, $behind lines on a replica that is behind"
+            case "$(basename "$run")" in
+              *12-* | *35-* | *41-*) ;;
+              *) [[ "$behind" -eq 0 ]] || wrong=1 ;;
+            esac
+          done
+          exit "$wrong"
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-logs-${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/chaos/**/logs/
+            ${{ runner.temp }}/chaos/**/history/
+          if-no-files-found: ignore
+          retention-days: 7
