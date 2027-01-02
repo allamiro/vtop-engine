@@ -39,7 +39,7 @@ jobs:
             if LATE_MS=$ms cargo test -p vtop-broker --test started_twice --locked "$T" -- --nocapture > out.txt 2>&1; then
               echo "$ms ms: passed"
             else
-              echo "$ms ms: FAILED"; bad=$((bad + 1)); cp out.txt bad.txt
+              echo "$ms ms: FAILED"; bad=$((bad + 1)); cat out.txt >> bad.txt
             fi
             grep -E 'LATE|left:|right:|panicked' out.txt | head -30
           done
