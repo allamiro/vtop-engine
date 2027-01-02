@@ -1,0 +1,288 @@
+# Proof for try/replica-positions. This file and .github/scratch are not for main.
+name: scratch
+
+on:
+  push:
+    branches: [try/replica-positions]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-${{ github.sha }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  DEPS: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+
+jobs:
+  checks:
+    name: naming, registry, docs, patches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Naming and substantiation
+        run: |
+          bash scripts/check-naming.sh
+          bash scripts/check-egress-claims.sh
+      - name: Format registry, surface removals, threat map, action pins
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r scripts/compat/requirements.txt
+          python scripts/check-format-registry.py --base 6c105f496
+          python scripts/check-surface-deprecations.py --base 6c105f496
+          python scripts/check-threat-map.py
+          python scripts/check-action-pins.py
+      - name: The re-introduction patches still apply
+        run: |
+          set -euo pipefail
+          for patch in scripts/live-chaos/history/reintroduce/*.patch; do
+            patch -p1 --batch --forward --dry-run < "$patch" > /dev/null \
+              || { echo "::error::$patch no longer applies to this tree; refresh it"; exit 1; }
+          done
+      - name: Every piece of handling the red proof removes is there once
+        run: python .github/scratch/red_proof.py --check
+      - name: Docs
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r docs/requirements.txt
+          python scripts/check-docs-yaml.py
+          python scripts/check-config-reference.py
+          mkdocs build --strict --site-dir "$RUNNER_TEMP/site"
+      - name: The selection of the compatibility cells
+        run: python -m unittest discover -s scripts/compat/tests
+
+  clippy:
+    name: fmt + clippy, and a check on the minimum version (${{ matrix.toolchain }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, 1.94.1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - if: matrix.toolchain == 'stable'
+        run: cargo fmt --all --check
+      - if: matrix.toolchain == 'stable'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # As ci.yml does it: main has a lint of its own on the older clippy.
+      - if: matrix.toolchain != 'stable'
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --workspace --all-targets --locked
+
+  test:
+    name: test ${{ matrix.package }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [vtop-observe, vtop-meta, vtop-node, vtop-cli, vtop-broker]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Test
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          set -o pipefail
+          cargo test -p "$PACKAGE" --locked --no-fail-fast 2>&1 \
+            | python3 scripts/ci-test-log.py --full "$RUNNER_TEMP/test.log"
+      - name: How long the search takes
+        if: matrix.package == 'vtop-meta' && !cancelled()
+        run: cargo test -p vtop-meta --lib --locked positions::model
+      - name: The seeds as the code writes them
+        if: matrix.package == 'vtop-meta' && failure()
+        run: |
+          cargo test -p vtop-meta --locked --lib --test codec_golden -- --ignored fuzz_seeds || true
+          git add -A
+          git diff --cached --binary > "$RUNNER_TEMP/seeds.patch"
+          git diff --cached --stat
+      - if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-log-${{ matrix.package }}
+          path: |
+            ${{ runner.temp }}/test.log
+            ${{ runner.temp }}/seeds.patch
+          if-no-files-found: ignore
+          retention-days: 7
+
+  fuzz-seeds:
+    name: the frame and decoder fuzz targets, their seeds and one minute each
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly-2026-07-22
+          targets: x86_64-unknown-linux-gnu
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: cargo-fuzz
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: fuzz
+          target: fuzz/target
+      - run: cp Cargo.lock fuzz/Cargo.lock
+      - run: cargo +nightly-2026-07-22 fuzz run vtpm_frame --target x86_64-unknown-linux-gnu -- -runs=0
+      - run: cargo +nightly-2026-07-22 fuzz run vtpm_frame --target x86_64-unknown-linux-gnu -- -max_total_time=60
+      - run: cargo +nightly-2026-07-22 fuzz run meta_decode --target x86_64-unknown-linux-gnu -- -max_total_time=60
+
+  red:
+    name: red without the handling (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Every test fails without its handling
+        run: python3 -u .github/scratch/red_proof.py --shard ${{ matrix.shard }}/12
+
+  older:
+    name: metadata directories from and for the published releases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      COMPAT_TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: debug-binaries
+      - name: Build the binaries
+        run: |
+          cargo build -p vtop-node --bin vtop-node --locked
+          cargo build -p vtop-cli --no-default-features --bin vtopctl --locked
+          mkdir head
+          cp target/debug/vtop-node target/debug/vtopctl head/
+      - uses: ./.github/actions/cosign
+      - name: Run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for tag in v0.13.3 v0.12.17; do
+            released="$(scripts/compat/fetch-release.sh "$tag" released "$COMPAT_TARGET")"
+            COMPAT_WORKDIR="$PWD/compat-work/$tag-forward" scripts/compat/cell.sh \
+              meta "$tag" forward refuse "$released" head "downgrade is not supported"
+            COMPAT_WORKDIR="$PWD/compat-work/$tag-upgrade" scripts/compat/cell.sh \
+              meta "$tag" upgrade pass "$released" head ""
+          done
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compat-logs
+          path: compat-work
+          if-no-files-found: ignore
+          retention-days: 7
+
+  shell:
+    name: shellcheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: |
+          docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.11.0 -x -P scripts/live-chaos/scenarios \
+            scripts/live-chaos/lib.sh scripts/live-chaos/scenarios/*.sh
+
+  live:
+    name: live chaos ${{ matrix.scenario }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: ["04", "09", "14", "23", "38", "39", "41", "42", "42 at level 11"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: debug-binaries
+      - name: Enable and verify unprivileged namespaces
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          unshare -rm bash -c 'mount -t tmpfs -o size=1m tmpfs /mnt && echo "mount namespaces OK"'
+      - if: matrix.scenario == '39'
+        run: scripts/live-chaos/install-kafka-client.sh
+      - name: Build the binaries
+        run: |
+          cargo build -p vtop-node --bin vtop-node --locked
+          cargo build -p vtop-cli --no-default-features --bin vtopctl --locked
+      - name: Run it once
+        if: matrix.scenario != '42 at level 11'
+        env:
+          CHAOS_SCENARIOS: ${{ matrix.scenario }}
+        run: CHAOS_PROFILE=debug CHAOS_WORKDIR="$RUNNER_TEMP/chaos" scripts/live-chaos/run-all.sh
+      - name: The control loses the last records
+        if: matrix.scenario == '42 at level 11'
+        run: |
+          set +e -uo pipefail
+          CHAOS_PROFILE=debug CHAOS_WORKDIR="$RUNNER_TEMP/chaos" CHAOS_FEATURE_LEVEL=11 \
+            scripts/live-chaos/scenarios/42-*.sh 2>&1 | tee "$RUNNER_TEMP/control.log"
+          [[ "${PIPESTATUS[0]}" -ne 0 ]] || { echo "::error::it did not fail"; exit 1; }
+          grep "FAIL: LOST: candidate .* leads at epoch .* with 110 of 160 acknowledged records" "$RUNNER_TEMP/control.log"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-${{ matrix.scenario }}
+          path: |
+            ${{ runner.temp }}/chaos/**/logs/
+            ${{ runner.temp }}/chaos/**/history/
+          if-no-files-found: ignore
+          retention-days: 7
