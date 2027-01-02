@@ -651,7 +651,7 @@ async fn a_loss_is_not_accepted_while_a_replica_that_is_asked_holds_the_mark() {
     assert!(!printed.contains("committed"), "{printed}");
     let log = std::fs::read_to_string(&audit_log).unwrap();
     let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
-    assert_eq!(last["request_id"], of_the_release, "{log}");
+    assert_eq!(last["correlation"]["request_id"], of_the_release, "{log}");
     assert_eq!(last["outcome"], "failure", "nothing was accepted: {log}");
 
     let id = Uuid::new_v4().to_string();
@@ -698,6 +698,8 @@ async fn a_lease_that_is_renewed_has_not_run_out_whatever_the_clock_says() {
             ..now
         }
     };
+    let consensus = &node.node.consensus;
+    consensus.set_leader_clock(move || an_hour_ago().issued_at_ms);
     let renewed = || match renewal(500, 520) {
         MetadataCommand::RenewRangeLeaseWithPositions {
             topic_uuid,
@@ -754,6 +756,14 @@ async fn a_lease_that_is_renewed_has_not_run_out_whatever_the_clock_says() {
     );
 
     stdout(&vtopctl(&args, &audit_log).await);
+    // By the nodes' clock the lease still runs, and another holder needs it released.
+    node.accepted(MetadataCommand::ReleaseRangeLease {
+        env: an_hour_ago(),
+        topic_uuid: TOPIC,
+        range_uuid: RANGE,
+        expected_fencing_epoch: 1,
+    })
+    .await;
     let read = AdminHandler::read_range_lease(
         node.node.consensus.as_ref(),
         vtop_meta::transport::AdminReadRangeLeaseRequest {
@@ -764,7 +774,7 @@ async fn a_lease_that_is_renewed_has_not_run_out_whatever_the_clock_says() {
     let generation = read.await.unwrap().range_generation;
     let acquired = node
         .apply(MetadataCommand::AcquireRangeLease {
-            env: env(),
+            env: an_hour_ago(),
             topic_uuid: TOPIC,
             range_uuid: RANGE,
             holder_node_uuid: FOLLOWER,
@@ -802,7 +812,7 @@ async fn a_lease_that_is_renewed_has_not_run_out_whatever_the_clock_says() {
     let report: Value = serde_json::from_str(&stdout(&vtopctl(&args, &audit_log).await)).unwrap();
     assert_eq!(
         report,
-        json!({"request_id": id, "used_up_at_epoch": 2, "sent": false})
+        json!({"report_version": 1, "request_id": id, "used_up_at_epoch": 2, "sent": false})
     );
 }
 
