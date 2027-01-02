@@ -536,8 +536,9 @@ An older copy has forgotten everything since it was made:
   majority of the old set can be nodes that lack the newest records.
 - **What each promotion proved**, and that a range has acknowledged records at
   all. A new leader is held to both.
-- **That an override was used.** `vtopctl node promote-unproven` can be used
-  once. A copy made between the command and its use holds it as unused.
+- **That an override was used.** `vtopctl node promote-unproven` and, from
+  v0.14.0, `vtopctl node accept-lost-records` can be used once. A copy made
+  between the command and its use holds it as unused.
 - **Topics, node registrations and consumer group positions** that are newer
   than the copy. A group that keeps its positions in metadata reads records
   again.

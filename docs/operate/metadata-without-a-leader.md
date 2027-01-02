@@ -460,7 +460,7 @@ there. If it is, do nothing. If not, most can be given again, after the data nod
 | `params.command` | Why, and what to do |
 |---|---|
 | `CreateTopic` | Only with the `topic_uuid` and the `root_range_uuid` of the record. Not if a data node has an epoch for the range: the epochs would begin at 1 again. Not if somebody made a topic of the same name since: the name would go to the old one |
-| `AttestUnprovenPromotion` | **Never from the record.** It says that records may be lost, and was meant for the replicas as they were then. If the range refuses to elect again, decide anew |
+| `AttestUnprovenPromotion`, `AcceptLostRecords` | **Never from the record.** It says that records may be lost, and was meant for the replicas as they were then. If the range refuses to elect again, decide anew |
 | `ConfirmReplicaRetired`, `ConfirmRetentionExpired` | They say that bytes are deleted. Only if you have looked, and they are |
 | `PlanReplicaRetirement`, `PlanRetention` | They allow a deletion. Decide anew. If the bytes are gone already, ask for help |
 | `RegisterSealedSegment`, `MarkSegmentVerified`, `CommitReplacementProof`, `CommitTierEvidence` | They carry what a check has shown. Run the check or the copy again (`vtopctl segment verify`, `vtopctl tier copy`), and take its numbers |

@@ -10,9 +10,10 @@ use uuid::Uuid;
 use vtop_log::env::{Env, OpenMode};
 use vtop_log::sim::SimStorage;
 use vtop_meta::{
-    AnswerLineage, Attribution, CommandActor, CommandEnvelope, HardState, HardStateFile, MetaLog,
-    MetaLogConfig, MetaLogEntry, MetaLogPayload, MetaMembership, MetaNodeId, MetaSnapshots,
-    MetaStateMachine, MetaStoreError, MetadataCommand, PromotionOutcome, QuorumAnswer,
+    AnswerLineage, Attribution, CommandActor, CommandEnvelope, ConfirmedOffset, FollowerPosition,
+    HardState, HardStateFile, MetaLog, MetaLogConfig, MetaLogEntry, MetaLogPayload, MetaMembership,
+    MetaNodeId, MetaSnapshots, MetaStateMachine, MetaStoreError, MetadataCommand,
+    PromotionAttestation, PromotionOutcome, QuorumAnswer, RecordedOffset,
     LINEAGE_VERDICTS_FEATURE_LEVEL,
 };
 
@@ -120,9 +121,6 @@ const GOLDEN_SET_RANGE_REPLICA_SET_HEX: &str = concat!(
     "0000000000000003",                 // expected generation 3
 );
 
-/// AttestUnprovenPromotion (#636), derived by hand from the layout: kind 39,
-/// the envelope, topic, range, the attested replica, the operator as a
-/// length-prefixed string.
 /// A holder's own release (#732), kind 41: kind 5's fields with the holder
 /// between the range and the epoch. Hand-derived from the layout.
 const GOLDEN_RELEASE_AS_HOLDER_HEX: &str = concat!(
@@ -135,6 +133,124 @@ const GOLDEN_RELEASE_AS_HOLDER_HEX: &str = concat!(
     "0000000000000007",                 // expected fencing epoch
 );
 
+/// A renewal with positions (from v0.14.0), kind 42: kind 29's fields, then
+/// the holder's log end, the mark and the followers, each place as an offset
+/// and the epoch of the record before it. Hand-derived from the layout.
+const GOLDEN_RENEW_WITH_POSITIONS_HEX: &str = concat!(
+    "002a",                             // kind 42
+    "00112233445566778899aabbccddee42", // request id
+    "0102030405060708",                 // issued_at_ms
+    "ffeeddccbbaa99887766554433221100", // topic
+    "0f1e2d3c4b5a69788796a5b4c3d2e1f0", // range
+    "bbbbbbbb000000000000000000000031", // holder
+    "0000000000000007",                 // expected fencing epoch 7
+    "0000000000003a98",                 // lease duration 15000 ms
+    "0000000000000208",                 // the holder's log ends at 520
+    "00000000000001f4",                 // the mark: 500,
+    "0000000000000007",                 // of epoch 7
+    "0002",                             // two followers
+    "bbbbbbbb000000000000000000000032",
+    "00000000000001f4", // confirmed 500,
+    "0000000000000007", // of epoch 7
+    "bbbbbbbb000000000000000000000033",
+    "0000000000000140", // confirmed 320,
+    "0000000000000005", // of epoch 5
+);
+
+/// An attestation that accepts lost records (from v0.14.0), kind 43: kind 39's
+/// fields and the mark that was accepted, as an offset and the epoch of the
+/// record before it. Hand-derived from the layout.
+const GOLDEN_ACCEPT_LOST_RECORDS_HEX: &str = concat!(
+    "002b",                             // kind 43
+    "00112233445566778899aabbccddee43", // request id
+    "0102030405060708",                 // issued_at_ms
+    "ffeeddccbbaa99887766554433221100", // topic
+    "0f1e2d3c4b5a69788796a5b4c3d2e1f0", // range
+    "bbbbbbbb000000000000000000000031", // the replica to start again from
+    "0003",                             // operator: 3 bytes
+    "6f7073",                           // "ops"
+    "00000000000001f4",                 // accepted mark 500,
+    "0000000000000007",                 // of epoch 7
+);
+
+/// A promotion whose record says that a loss was accepted (from v0.14.0):
+/// outcome tag 5, which is tag 4 with the accepted mark behind the attestation,
+/// and an answer may say 0 for "no verdict". Hand-derived from the layout.
+const GOLDEN_REPORT_PROMOTION_ACCEPTED_LOSS_HEX: &str = concat!(
+    "001e",                             // kind 30
+    "00112233445566778899aabbccddee0a", // request id
+    "0102030405060708",                 // issued_at_ms
+    "ffeeddccbbaa99887766554433221100", // topic
+    "0f1e2d3c4b5a69788796a5b4c3d2e1f0", // range
+    "bbbbbbbb000000000000000000000031", // holder
+    "0000000000000007",                 // fencing epoch 7
+    "05",                               // established, with an accepted loss
+    "01",
+    "0000000000000190", // boundary 400
+    "00",               // no sealed prefix end
+    "0002",             // two answers
+    "bbbbbbbb000000000000000000000031",
+    "0000000000000191", // the holder at 401
+    "00",               // no verdict recorded
+    "bbbbbbbb000000000000000000000032",
+    "0000000000000190",                 // a replica at 400
+    "00",                               // no verdict recorded
+    "00000002",                         // votes
+    "00000002",                         // required
+    "00112233445566778899aabbccddee43", // attestation id
+    "bbbbbbbb000000000000000000000031", // the replica it names
+    "0003",                             // operator: 3 bytes
+    "6f7073",                           // "ops"
+    "0102030405060708",                 // attested_at_ms
+    "00000000000001f4",                 // accepted mark 500,
+    "0000000000000006",                 // of epoch 6
+);
+
+/// A snapshot payload of the two records level 12 adds, and no request
+/// answered: value tag 28 under the key of the plain attestation, and value
+/// tag 27 under a key of its own. Hand-derived from the layout.
+const GOLDEN_POSITIONS_PAYLOAD_HEX: &str = concat!(
+    "0001",                             // payload version 1
+    "00000002",                         // two records
+    "0023",                             // key: 35 bytes
+    "000016",                           // shard 0, category 22: the attestation
+    "ffeeddccbbaa99887766554433221100", // topic
+    "0f1e2d3c4b5a69788796a5b4c3d2e1f0", // range
+    "0000003e",                         // value: 62 bytes
+    "1c",                               // tag 28: it accepts lost records
+    "00112233445566778899aabbccddee43", // attestation id
+    "bbbbbbbb000000000000000000000031", // the replica it names
+    "0003",                             // operator: 3 bytes
+    "6f7073",                           // "ops"
+    "0102030405060708",                 // attested_at_ms
+    "00000000000001f4",                 // accepted mark 500,
+    "0000000000000007",                 // of epoch 7
+    "0023",                             // key: 35 bytes
+    "000018",                           // shard 0, category 24: the positions
+    "ffeeddccbbaa99887766554433221100", // topic
+    "0f1e2d3c4b5a69788796a5b4c3d2e1f0", // range
+    "0000007b",                         // value: 123 bytes
+    "1b",                               // tag 27
+    "0000000000000007",                 // reported under epoch 7
+    "0102030405060708",                 // reported_at_ms
+    "00000000000001f4",                 // the mark: 500,
+    "0000000000000007",                 // of epoch 7,
+    "0000000000000007",                 // confirmed under grant 7
+    "0002",                             // two positions, sorted by node
+    "bbbbbbbb000000000000000000000031",
+    "00000000000001f4", // 500,
+    "0000000000000007", // of epoch 7,
+    "0000000000000007", // confirmed under grant 7
+    "bbbbbbbb000000000000000000000033",
+    "0000000000000140", // 320,
+    "0000000000000004", // of epoch 4,
+    "0000000000000005", // confirmed under grant 5
+    "00000000",         // no answered request
+);
+
+/// AttestUnprovenPromotion (#636), derived by hand from the layout: kind 39,
+/// the envelope, topic, range, the attested replica, the operator as a
+/// length-prefixed string.
 const GOLDEN_ATTEST_UNPROVEN_PROMOTION_HEX: &str = concat!(
     "0027",                             // kind 39
     "00112233445566778899aabbccddee07", // request id
@@ -581,6 +697,134 @@ fn release_as_holder_command_matches_golden_vector() {
         9,
         "gated: older voters cannot decode it"
     );
+}
+
+#[test]
+fn the_positions_commands_match_their_golden_vectors() {
+    let env = |last: &str| CommandEnvelope {
+        request_id: Uuid::parse_str(&format!("00112233-4455-6677-8899-aabbccddee{last}")).unwrap(),
+        issued_at_ms: 0x0102_0304_0506_0708,
+    };
+    let node =
+        |last: &str| Uuid::parse_str(&format!("bbbbbbbb-0000-0000-0000-0000000000{last}")).unwrap();
+    let topic_uuid = Uuid::parse_str("ffeeddcc-bbaa-9988-7766-554433221100").unwrap();
+    let range_uuid = Uuid::parse_str("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0").unwrap();
+    let at = |offset, epoch| ConfirmedOffset { offset, epoch };
+    let renewal = MetadataCommand::RenewRangeLeaseWithPositions {
+        env: env("42"),
+        topic_uuid,
+        range_uuid,
+        holder_node_uuid: node("31"),
+        expected_fencing_epoch: 7,
+        lease_duration_ms: 15_000,
+        holder_log_end: 520,
+        mark: at(500, 7),
+        followers: vec![
+            FollowerPosition {
+                node_uuid: node("32"),
+                confirmed: at(500, 7),
+            },
+            FollowerPosition {
+                node_uuid: node("33"),
+                confirmed: at(320, 5),
+            },
+        ],
+    };
+    let accepts = MetadataCommand::AcceptLostRecords {
+        env: env("43"),
+        topic_uuid,
+        range_uuid,
+        replica_node_uuid: node("31"),
+        operator: "ops".to_owned(),
+        accepted_mark: at(500, 7),
+    };
+    for (command, golden) in [
+        (renewal, GOLDEN_RENEW_WITH_POSITIONS_HEX),
+        (accepts, GOLDEN_ACCEPT_LOST_RECORDS_HEX),
+    ] {
+        let encoded = command.encode().unwrap();
+        assert_eq!(to_hex(&encoded), golden);
+        assert_eq!(MetadataCommand::decode(&encoded).unwrap(), command);
+        assert_eq!(
+            command.feature_level(),
+            12,
+            "gated: older voters cannot decode it"
+        );
+    }
+}
+
+/// A promotion that is recorded with an accepted loss, gated like the command
+/// that accepts one.
+#[test]
+fn a_promotion_report_with_an_accepted_loss_matches_golden_vector() {
+    let holder = "bbbbbbbb-0000-0000-0000-000000000031";
+    let mut command = golden_report(
+        "00112233-4455-6677-8899-aabbccddee0a",
+        vec![
+            answer(holder, 401, None),
+            answer("bbbbbbbb-0000-0000-0000-000000000032", 400, None),
+        ],
+    );
+    if let MetadataCommand::ReportPromotionOutcome {
+        outcome: PromotionOutcome::Established { attestation, .. },
+        ..
+    } = &mut command
+    {
+        *attestation = Some(PromotionAttestation {
+            attestation_id: Uuid::parse_str("00112233-4455-6677-8899-aabbccddee43").unwrap(),
+            replica_node_uuid: Uuid::parse_str(holder).unwrap(),
+            operator: "ops".to_owned(),
+            attested_at_ms: 0x0102_0304_0506_0708,
+            accepted_mark: Some(ConfirmedOffset {
+                offset: 500,
+                epoch: 6,
+            }),
+        });
+    }
+    let encoded = command.encode().unwrap();
+    assert_eq!(to_hex(&encoded), GOLDEN_REPORT_PROMOTION_ACCEPTED_LOSS_HEX);
+    assert_eq!(MetadataCommand::decode(&encoded).unwrap(), command);
+    assert_eq!(command.feature_level(), 12);
+}
+
+/// The records of level 12 in a snapshot: read, and written again as the same
+/// bytes.
+#[test]
+fn the_positions_snapshot_payload_is_pinned() {
+    let node =
+        |last: &str| Uuid::parse_str(&format!("bbbbbbbb-0000-0000-0000-0000000000{last}")).unwrap();
+    let topic_uuid = Uuid::parse_str("ffeeddcc-bbaa-9988-7766-554433221100").unwrap();
+    let range_uuid = Uuid::parse_str("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0").unwrap();
+    let golden = from_hex(GOLDEN_POSITIONS_PAYLOAD_HEX);
+    let state = MetaStateMachine::decode_snapshot(&golden).unwrap();
+
+    let attestation = state.promotion_attestation(topic_uuid, range_uuid).unwrap();
+    assert_eq!(attestation.replica_node_uuid, node("31"));
+    assert_eq!(attestation.operator, "ops");
+    assert_eq!(
+        attestation.accepted_mark,
+        Some(ConfirmedOffset {
+            offset: 500,
+            epoch: 7,
+        })
+    );
+
+    let record = state
+        .range_replica_positions(topic_uuid, range_uuid)
+        .unwrap();
+    let at = |offset, epoch, confirmed_under| RecordedOffset {
+        offset,
+        epoch,
+        confirmed_under,
+    };
+    assert_eq!(record.reported_under, 7);
+    assert_eq!(record.reported_at_ms, 0x0102_0304_0506_0708);
+    assert_eq!(record.mark, at(500, 7, 7));
+    assert_eq!(record.position_of(node("31")), Some(&at(500, 7, 7)));
+    assert_eq!(record.position_of(node("32")), None);
+    assert_eq!(record.position_of(node("33")), Some(&at(320, 4, 5)));
+
+    assert_eq!(state.encode_snapshot().unwrap(), golden);
 }
 
 #[test]
@@ -1338,6 +1582,22 @@ fn golden_fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
         (
             "golden-snapshot-retention-before-transitions",
             with(3, GOLDEN_RETENTION_PAYLOAD_HEX_BEFORE_TRANSITIONS),
+        ),
+        (
+            "golden-command-renew-with-positions",
+            with(0, GOLDEN_RENEW_WITH_POSITIONS_HEX),
+        ),
+        (
+            "golden-command-accept-lost-records",
+            with(0, GOLDEN_ACCEPT_LOST_RECORDS_HEX),
+        ),
+        (
+            "golden-command-report-promotion-accepted-loss",
+            with(0, GOLDEN_REPORT_PROMOTION_ACCEPTED_LOSS_HEX),
+        ),
+        (
+            "golden-snapshot-replica-positions",
+            with(3, GOLDEN_POSITIONS_PAYLOAD_HEX),
         ),
         ("golden-frames-entry", with(4, GOLDEN_ENTRY_FRAME_HEX)),
     ]

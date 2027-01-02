@@ -46,6 +46,7 @@ const CATEGORY_RANGE_REPLICA_SET: u8 = 20;
 const CATEGORY_NODE_VERSION: u8 = 21;
 const CATEGORY_PROMOTION_ATTESTATION: u8 = 22;
 const CATEGORY_AUDIT_ENTRY: u8 = 23;
+const CATEGORY_RANGE_REPLICA_POSITIONS: u8 = 24;
 
 /// Consumer-group names reuse the topic-name bound so group identity stays
 /// allocation-bounded on the wire and in snapshots.
@@ -185,6 +186,12 @@ pub enum MetaKey {
     AuditEntry {
         apply_index: u64,
     },
+    /// What a range's replicas confirmed, as its leaders reported it with
+    /// their lease renewals (feature level 12).
+    RangeReplicaPositions {
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    },
 }
 
 /// Validate a topic name against the shared 249-byte semantics.
@@ -237,6 +244,7 @@ impl MetaKey {
             MetaKey::PromotionAttestation { .. } => CATEGORY_PROMOTION_ATTESTATION,
             MetaKey::NodeVersion { .. } => CATEGORY_NODE_VERSION,
             MetaKey::AuditEntry { .. } => CATEGORY_AUDIT_ENTRY,
+            MetaKey::RangeReplicaPositions { .. } => CATEGORY_RANGE_REPLICA_POSITIONS,
         }
     }
 
@@ -346,6 +354,10 @@ impl MetaKey {
                 range_uuid,
             }
             | MetaKey::PromotionAttestation {
+                topic_uuid,
+                range_uuid,
+            }
+            | MetaKey::RangeReplicaPositions {
                 topic_uuid,
                 range_uuid,
             } => {
@@ -473,6 +485,10 @@ impl MetaKey {
             },
             CATEGORY_AUDIT_ENTRY => MetaKey::AuditEntry {
                 apply_index: reader.u64("audit entry apply index")?,
+            },
+            CATEGORY_RANGE_REPLICA_POSITIONS => MetaKey::RangeReplicaPositions {
+                topic_uuid: reader.uuid("topic uuid")?,
+                range_uuid: reader.uuid("range uuid")?,
             },
             CATEGORY_TOPIC_RETENTION_POLICY => MetaKey::TopicRetentionPolicy {
                 topic_uuid: reader.uuid("topic uuid")?,
@@ -608,6 +624,13 @@ impl fmt::Display for MetaKey {
             MetaKey::AuditEntry { apply_index } => {
                 write!(formatter, "/meta/0/audit-entry/{apply_index}")
             }
+            MetaKey::RangeReplicaPositions {
+                topic_uuid,
+                range_uuid,
+            } => write!(
+                formatter,
+                "/meta/0/range-replica-positions/{topic_uuid}/{range_uuid}"
+            ),
         }
     }
 }
@@ -630,6 +653,10 @@ mod tests {
                 range_uuid: Uuid::from_u128(3),
             },
             MetaKey::PromotionAttestation {
+                topic_uuid: Uuid::from_u128(2),
+                range_uuid: Uuid::from_u128(3),
+            },
+            MetaKey::RangeReplicaPositions {
                 topic_uuid: Uuid::from_u128(2),
                 range_uuid: Uuid::from_u128(3),
             },

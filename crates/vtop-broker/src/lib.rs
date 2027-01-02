@@ -33,6 +33,7 @@
 mod accept;
 pub mod committed_floor;
 pub mod compare_replicas;
+pub mod confirmed_positions;
 pub mod fencing_epochs;
 pub mod group_commit;
 pub mod inherited;
@@ -1185,6 +1186,9 @@ pub struct MetaFencingEpoch {
     /// Whether this node found itself without acknowledged records while it led,
     /// and leaves the range to a replica that holds them.
     give_way: missing_records::GiveWay,
+    /// Wakes the holder's agent for its next renewal. Keeps one call that nobody
+    /// waited for.
+    renewal: Arc<tokio::sync::Notify>,
 }
 
 /// See [`MetaFencingEpoch::writes_refused_view_inactive`].
@@ -1248,6 +1252,7 @@ impl MetaFencingEpoch {
             refused_inactive: Arc::default(),
             terms: LeaseTerms::of_the_config(),
             give_way: Default::default(),
+            renewal: Arc::default(),
         }
     }
 
@@ -1278,6 +1283,7 @@ impl MetaFencingEpoch {
             refused_inactive: Arc::default(),
             terms: LeaseTerms::of_a_lease(),
             give_way: Default::default(),
+            renewal: Arc::default(),
         }
     }
 
@@ -1401,6 +1407,18 @@ impl MetaFencingEpoch {
             .published
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The node that holds the lease should renew it soon: see
+    /// [`replication::LeaderLineage::ask_for_a_renewal`].
+    pub fn ask_for_a_renewal(&self) {
+        self.renewal.notify_one();
+    }
+
+    /// Until somebody asked for a renewal, or at once if that was since the last
+    /// time this returned.
+    pub async fn renewal_asked_for(&self) {
+        self.renewal.notified().await;
     }
 
     /// Record a change for [`Self::published`]. Takes the state so that it is
@@ -1686,6 +1704,8 @@ pub struct LocalBroker {
     /// Set while the boundary a v1 promotion counted waits for that rule.
     /// Unlike `boundary_pending`, reads below the mark go on.
     inherited_unproven: AtomicBool,
+    /// For a report of the replicas' positions.
+    synced_end: confirmed_positions::SyncedEnd,
     /// When the last round of [`Self::commit_the_log`] ended without a quorum.
     log_missed_its_quorum: Mutex<Option<std::time::Instant>>,
     /// See [`Self::stop_acknowledging`].
@@ -1877,6 +1897,7 @@ impl LocalBroker {
             boundary_pending: AtomicBool::new(false),
             inherited: Mutex::new(None),
             inherited_unproven: AtomicBool::new(false),
+            synced_end: confirmed_positions::SyncedEnd::default(),
             log_missed_its_quorum: Mutex::new(None),
             acknowledges_nothing: AtomicBool::new(false),
             committed_floor: Mutex::new(None),
@@ -4429,9 +4450,9 @@ fn map_metadata_error(error: &MetadataError) -> (ErrorCode, String) {
         MetadataError::GenerationMismatch { .. } => {
             (ErrorCode::CheckpointConflict, error.to_string())
         }
-        MetadataError::EpochMismatch { .. } | MetadataError::LineageMismatch { .. } => {
-            (ErrorCode::WrongLineage, error.to_string())
-        }
+        MetadataError::EpochMismatch { .. }
+        | MetadataError::LineageMismatch { .. }
+        | MetadataError::RecordsMissing { .. } => (ErrorCode::WrongLineage, error.to_string()),
         MetadataError::AlreadyExists | MetadataError::NotFound => {
             (ErrorCode::InvalidRequest, error.to_string())
         }

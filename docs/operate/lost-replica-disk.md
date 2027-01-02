@@ -22,7 +22,9 @@ later elect a leader, and the new leader holds it.
 That reasoning assumes one thing about each replica: **when it comes back, it has
 the storage it had synced.** A replica that says "I hold records up to 100" must
 still hold them. The cluster has one other record of it, and not a complete one:
-metadata keeps what each replica answered when a leader was last elected.
+metadata keeps what each replica answered when a leader was last elected, and, from
+v0.14.0 at metadata feature level 12, what each confirmed up to the leader's last
+lease renewal.
 
 A disk that is lost, replaced, or restored from an older copy breaks the
 assumption. The node starts, holds fewer records than it acknowledged, and says
@@ -32,7 +34,8 @@ replica's disk is not covered by the promise.** Two cases of it are covered sinc
 [a replica that comes back empty](#a-replica-that-comes-back-empty-from-v0123) from
 v0.12.3 on, and
 [one that comes back with older records](#a-replica-that-comes-back-with-older-records-from-v0134)
-from v0.13.4 on, as long as it holds less than metadata knows it held. The rest is still
+from v0.13.4 on, as long as it holds less than metadata knows it held. From v0.14.0
+metadata [knows more](#what-the-leaders-reported-from-v0140). The rest is still
 a limit, and the steps on this page apply to every release.
 Since v0.12.2 a node whose segment files were deleted, while its small files
 stayed, refuses to start
@@ -58,6 +61,24 @@ Only elections recorded by a leader running v0.8.0 or later at metadata feature
 level 6 or higher can establish that position. It can be lower than the offset
 the replica actually reached
 ([details](#a-replica-that-comes-back-with-older-records-from-v0134)).
+
+### A follower that lost records while the leader runs (from v0.14.0)
+
+The leader remembers what each follower confirmed since it got the lease. A
+follower that comes back with less has lost records, and the leader says so once:
+`it confirmed this leader's records up to offset 100 and now holds them up to
+offset 50 only`. `vtop_broker_follower_behind_confirmed` is 1 for it until the leader
+has sent it all of them again. Nobody has to do anything for that. If nobody
+replaced or restored that disk, find out what did.
+
+While it is 1, keep the leader and the other replicas running: this is the time in
+which the steps on this page matter. After a restart or a new election the leader
+does not remember, and the metric is 0 although the replica may still be filling.
+
+At metadata feature level 12 the leader writes the position down in metadata before
+it sends the records ([Level 12](../reference/compatibility.md#level-12-replica-positions)).
+Then the next election knows it too
+([what the leaders reported](#what-the-leaders-reported-from-v0140)).
 
 ### The leader itself lost records
 
@@ -945,6 +966,122 @@ when every replica answers, and `promote-unproven` is there if one cannot.
 These rules were tested with the real election and replication code over simulated
 disks, and not by putting back a disk on real processes.
 
+## What the leaders reported, from v0.14.0
+
+The two rules above know what a replica held at the last election. At [metadata
+feature level 12](../reference/compatibility.md#level-12-replica-positions) the leader
+also tells metadata, with every renewal of its lease, up to where each replica
+confirmed records, and up to where a majority did. The second is the **mark**: every
+record below it was acknowledged, or could have been. `vtopctl meta replica-positions`
+shows both. An election uses them in three ways:
+
+- **A node whose log ends below the mark does not lead.** The refusal is
+  `below_published`.
+- **A replica that holds less than it confirmed does not count**, as in [the section
+  above](#a-replica-that-comes-back-with-older-records-from-v0134), until it holds as
+  much again. This position is newer, and it is there also when the range has had only
+  its first leader.
+- **A node that has another record at the mark does not lead**, although it has enough
+  of them. Each position says in which epoch its last record was written. If the
+  leader that reported it wrote that record itself, every copy has that epoch, and a
+  node with another one lacks the record. The refusal is `below_published`, and
+  `promote-unproven` does not change it.
+
+There is one case in between. A leader also reports a mark whose last record an earlier
+leader wrote. A replica that got that record from a release before v0.8.0 can have
+another epoch for it. So a node with another epoch there may have the same record, or
+another one. It leads once every replica of the set has answered, with a history that
+agrees with its own and no more records than it has. Until then the refusal is
+`lineage_unproven`, and the log says `its record before offset ... is of epoch ..., and a
+majority confirmed one of epoch ... there`, with the replicas it waits for in
+`not_in_agreement`. Bring those back. **`promote-unproven` ends this wait too, and here it
+can lose acknowledged records**: one of those replicas may hold them, and this node not.
+Use it only if none of them can come back.
+
+A range with one replica compares its own log with the mark before it serves, if it was
+once recorded with more replicas. It has nobody to wait for, so only what is certain
+holds it back: a log that ends below the mark, or another record there.
+
+**If the records are lost for good**, no replica can lead any more, by design. An operator
+has to [accept the loss](#accept-that-acknowledged-records-are-lost-from-v0140).
+
+**What it still does not cover:**
+
+- Records acknowledged since the last report. A leader reports with each renewal
+  (every 5 seconds with the default lease), so a replica that lost only those counts.
+- A mark with epoch 0. The leader could not say the epoch, or the range was promoted
+  with `promote-unproven` by a replica without a history. Then only the offset is
+  compared, and a node with as many other records as the mark says can lead. The next
+  leader that knows the epoch fills it in.
+- A replica that is being filled again, from its position on and until it has caught up.
+- A leader that does not report: one of an older release, one whose lease was granted
+  without an end, and a range with one replica.
+- A metadata tier that was restored from an older copy, as above.
+
+**What it costs.** With one replica down, a range can wait where it did not before: for
+the replica that holds the records. That is what the rule is for. A healthy range does not
+wait: what a majority confirmed is on every replica that can be elected with its vote. If
+metadata does not say what was reported, nobody leads until it does, as with the recorded
+boundaries.
+
+This too was tested with the real election and replication code over simulated disks, and
+not by putting back a disk on real processes.
+
+### Accept that acknowledged records are lost, from v0.14.0
+
+This is the last resort, for a range that has no leader because every disk that had some
+acknowledged records is gone. Do these in order, and stop as soon as the range has a
+leader.
+
+1. **Bring back every replica whose disk may still hold the records**, on the disk it had,
+   as a candidate (`role: candidate`). If one of them holds them, it leads, and nothing is
+   lost. Wait some lease lifetimes.
+2. **Look for a backup of a replica's data directory that reaches the mark.** Here, and only
+   here, a restored copy is better than none: nobody else has the records. Start that
+   replica on it as in step 1.
+3. **See what is lost.** This changes nothing:
+
+   ```bash
+   vtopctl node accept-lost-records --meta-config <meta client yaml> \
+     --topic <topic uuid> --range <range uuid> \
+     --replica <node uuid> --replicas node-client.yaml
+   ```
+
+   It prints the mark, what each replica once confirmed, what each holds now, and which
+   records `--replica` lacks. Name the replica that lacks the fewest: run it for each one.
+   One that ends below the mark lacks the records from its end on. One that has another
+   record there can lack more than that, from where its history leaves that of the last
+   leader (`vtopctl meta transitions --replicas node-client.yaml` shows the histories).
+4. **Stop the replicas and copy every replica's data directory aside**, also the ones that
+   look useless. After the next step the other replicas discard what the named one does not
+   have, and a copy is then the only place where a record can still be found. **Delete no
+   file**, neither in the directories nor in the copies. Start the replicas again.
+5. **Accept the loss.** Step 3 printed the command, with the mark that it showed:
+
+   ```bash
+   vtopctl node accept-lost-records --meta-config <meta client yaml> \
+     --topic <topic uuid> --range <range uuid> --replica <node uuid> \
+     --accepted-mark <offset>@<epoch> --i-accept-data-loss --operator <you>
+   ```
+
+   Metadata refuses it if the mark is another one by now: go back to step 3. It is
+   recorded with your name (`promotion.attest` in the audit log).
+6. **Wait for the leader.** The named replica leads at its next attempt, if it is a
+   candidate and reaches a majority of the replicas. `vtopctl meta transitions` shows the
+   promotion as `ATTESTED`, with the mark that was given up. What was recorded for the range
+   before is gone then, and it begins again from what that replica has.
+7. **Tell those who use the range.** A consumer can have read records that are not there any
+   more, and new records take their offsets. Producers that were told the records are
+   stored will not send them again by themselves. `vtopctl segment compare` shows where
+   two copies of step 4 differ.
+
+Until the replica named in step 5 leads, a replica that holds the records can still lead.
+Then nothing is lost, and the acceptance is used up without an effect.
+
+The command needs metadata feature level 12. Below it, no mark is recorded, and
+`promote-unproven` is the way out. It does not help a replica that ends below the last
+boundary that `vtopctl meta transitions` lists.
+
 ## What not to do
 
 - Do not start a replica on an empty directory, a new disk, or a restored copy.
@@ -962,4 +1099,5 @@ disks, and not by putting back a disk on real processes.
 A fix is planned so that a replica with new, empty or older storage is not
 counted in an election until it has caught up with everything it may have
 acknowledged. Until then, the steps above are the protection for the cases that
-are [still](#what-is-still-not-covered) [not covered](#what-is-not-covered-by-it).
+are [still](#what-is-still-not-covered) [not covered](#what-is-not-covered-by-it), also
+[from v0.14.0 on](#what-the-leaders-reported-from-v0140).

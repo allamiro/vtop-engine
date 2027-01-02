@@ -115,6 +115,10 @@ pub enum NodeCommand {
     /// Never automatic and never a configuration default. Needs metadata
     /// feature level 8 and `--i-accept-data-loss`. See
     /// docs/PRODUCTION_HA.md before running it.
+    ///
+    /// It does not help a replica that metadata knows to lack acknowledged
+    /// records (the refusal `below_published`): for that see
+    /// `accept-lost-records`.
     PromoteUnproven {
         /// A `vtopctl meta` admin client YAML (endpoint and PEM paths).
         #[arg(long)]
@@ -141,6 +145,27 @@ pub enum NodeCommand {
         #[arg(long)]
         request_id: Option<Uuid>,
     },
+    /// LAST RESORT: let a range lead on without acknowledged records that no
+    /// replica has any more (from v0.14.0).
+    ///
+    /// Without --i-accept-data-loss this changes nothing. It shows up to where
+    /// the range's records were acknowledged, what each replica once confirmed
+    /// and, with --replicas, what each holds now and what --replica lacks. It
+    /// prints the command that accepts exactly that loss.
+    ///
+    /// A replica that lacks records a majority confirmed never leads, also not
+    /// under `promote-unproven` (the refusal `below_published`). So bring back a
+    /// replica that holds them first: nothing is lost then. If their disks are
+    /// gone for good, copy every replica's data directory aside, delete no file,
+    /// and accept the loss for the replica that holds the most. At its next
+    /// promotion it leads with what it has, and the range begins again from
+    /// there. The others are then brought in line with it, and discard what it
+    /// does not have.
+    ///
+    /// The loss is accepted for the mark in --accepted-mark only. Metadata
+    /// refuses it if more was confirmed since. Needs metadata feature level 12.
+    /// See docs/operate/lost-replica-disk.md before running it.
+    AcceptLostRecords(crate::accept_lost::AcceptLostArgs),
     /// Change a range's roll thresholds by rolling once (#314).
     ///
     /// A segment's limits live in its header and are carried forward at every
@@ -368,6 +393,19 @@ pub(crate) async fn epoch_vectors(
         vectors.push((replica.node_uuid, replica.addr.clone(), outcome));
     }
     Ok(vectors)
+}
+
+/// Where each replica's durable log ends, or why it did not say.
+pub(crate) async fn durable_ends(
+    path: &Path,
+    timeout: Duration,
+) -> Result<Vec<(Uuid, Result<u64, String>)>, String> {
+    let reports = collect(&load_config(path)?, timeout).await?;
+    let ends = reports.into_iter().map(|report| {
+        let end = report.outcome.map(|status| status.local_committed_offset);
+        (report.node_uuid, end)
+    });
+    Ok(ends.collect())
 }
 
 /// The node-status config's range against the one the audit named.
@@ -687,19 +725,7 @@ async fn run_inner(command: NodeCommand, json: bool) -> Result<i32, String> {
                 Err(refusal) => {
                     // Refused before anything was sent: a refused
                     // destructive action is itself on the record (#694).
-                    let event = vtop_observe::audit::AuditEvent::new(
-                        vtop_observe::audit::Action::PromotionAttest,
-                        vtop_observe::audit::Stage::Client,
-                        vtop_observe::audit::Actor::local(),
-                        vtop_observe::audit::Target::new("range", Some(format!("{topic}/{range}"))),
-                        vtop_observe::audit::Outcome::Refused,
-                    )
-                    .request_id(request_id)
-                    .param("topic_uuid", topic)
-                    .param("range_uuid", range)
-                    .param("replica_node_uuid", replica)
-                    .reason(format!("refused before sending: {refusal}"));
-                    crate::audit::record_best_effort(&event);
+                    refused_attestation(request_id, topic, range, replica, Vec::new(), &refusal);
                     return Err(refusal);
                 }
             };
@@ -733,6 +759,7 @@ async fn run_inner(command: NodeCommand, json: bool) -> Result<i32, String> {
             }
             Ok(0)
         }
+        NodeCommand::AcceptLostRecords(args) => crate::accept_lost::run(args, json).await,
         NodeCommand::ReconfigureRange {
             data_dir,
             max_record_bytes,
@@ -782,6 +809,41 @@ async fn run_inner(command: NodeCommand, json: bool) -> Result<i32, String> {
             Ok(0)
         }
     }
+}
+
+/// The record of an attestation that was refused before anything was sent.
+pub(crate) fn refused_attestation(
+    request_id: Uuid,
+    topic: Uuid,
+    range: Uuid,
+    replica: Uuid,
+    params: Vec<(&'static str, u64)>,
+    refusal: &str,
+) {
+    let mut event = vtop_observe::audit::AuditEvent::new(
+        vtop_observe::audit::Action::PromotionAttest,
+        vtop_observe::audit::Stage::Client,
+        vtop_observe::audit::Actor::local(),
+        vtop_observe::audit::Target::new("range", Some(format!("{topic}/{range}"))),
+        vtop_observe::audit::Outcome::Refused,
+    )
+    .request_id(request_id)
+    .param("topic_uuid", topic)
+    .param("range_uuid", range)
+    .param("replica_node_uuid", replica);
+    for (name, value) in params {
+        event = event.param(name, value);
+    }
+    let event = event.reason(format!("refused before sending: {refusal}"));
+    crate::audit::record_best_effort(&event);
+}
+
+/// The operator of a run that has accepted what it says.
+pub(crate) fn operator_of_this_run(operator: Option<String>) -> Result<String, String> {
+    let from_environment = std::env::var("USER")
+        .ok()
+        .or_else(|| std::env::var("LOGNAME").ok());
+    attesting_operator(true, operator, from_environment)
 }
 
 /// The operator an attestation names (#636), and the refusal without the

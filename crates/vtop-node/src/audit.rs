@@ -341,6 +341,17 @@ mod tests {
                 replica_node_uuid: Uuid::from_u128(3),
                 operator: "ops".into(),
             },
+            MetadataCommand::AcceptLostRecords {
+                env: env(),
+                topic_uuid: Uuid::from_u128(1),
+                range_uuid: Uuid::from_u128(2),
+                replica_node_uuid: Uuid::from_u128(3),
+                operator: "ops".into(),
+                accepted_mark: vtop_meta::ConfirmedOffset {
+                    offset: 4_096,
+                    epoch: 7,
+                },
+            },
             MetadataCommand::SetNodeState {
                 env: env(),
                 node_uuid: Uuid::from_u128(3),

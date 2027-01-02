@@ -20,7 +20,8 @@ use super::wire::{
     AdminInitRequest, AdminMembershipResponse, AdminProposeRequest, AdminProposeResponse,
     AdminReadGroupCursorRequest, AdminReadGroupCursorResponse,
     AdminReadPromotionAttestationRequest, AdminReadPromotionAttestationResponse,
-    AdminReadRangeLeaseRequest, AdminReadRangeLeaseResponse, AdminReadRangeReplicaSetRequest,
+    AdminReadRangeLeaseRequest, AdminReadRangeLeaseResponse, AdminReadRangeReplicaPositionsRequest,
+    AdminReadRangeReplicaPositionsResponse, AdminReadRangeReplicaSetRequest,
     AdminReadRangeReplicaSetResponse, AdminReadRangeTransitionsRequest,
     AdminReadRangeTransitionsResponse, AdminReadSegmentPlacementRequest,
     AdminReadSegmentPlacementResponse, AdminStatusRequest, AdminStatusResponse, NotLeaderHint,
@@ -31,6 +32,7 @@ use super::wire::{
     KIND_ADMIN_READ_GROUP_CURSOR_REQ, KIND_ADMIN_READ_GROUP_CURSOR_RESP,
     KIND_ADMIN_READ_PROMOTION_ATTESTATION_REQ, KIND_ADMIN_READ_PROMOTION_ATTESTATION_RESP,
     KIND_ADMIN_READ_RANGE_LEASE_REQ, KIND_ADMIN_READ_RANGE_LEASE_RESP,
+    KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_REQ, KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_RESP,
     KIND_ADMIN_READ_RANGE_REPLICA_SET_REQ, KIND_ADMIN_READ_RANGE_REPLICA_SET_RESP,
     KIND_ADMIN_READ_RANGE_TRANSITIONS_REQ, KIND_ADMIN_READ_RANGE_TRANSITIONS_RESP,
     KIND_ADMIN_READ_SEGMENT_PLACEMENT_REQ, KIND_ADMIN_READ_SEGMENT_PLACEMENT_RESP,
@@ -180,6 +182,16 @@ pub trait AdminHandler: Send + Sync {
     ) -> TransportResult<AdminReadPromotionAttestationResponse> {
         Err(TransportError::Protocol(
             "this admin handler does not serve promotion attestation reads".to_owned(),
+        ))
+    }
+    /// Linearizable read of what a range's replicas confirmed. Defaulted to a
+    /// refusal, as the others are.
+    async fn read_range_replica_positions(
+        &self,
+        _request: AdminReadRangeReplicaPositionsRequest,
+    ) -> TransportResult<AdminReadRangeReplicaPositionsResponse> {
+        Err(TransportError::Protocol(
+            "this admin handler does not serve replica position reads".to_owned(),
         ))
     }
     /// Linearizable read of the cluster's feature level and what each node
@@ -750,6 +762,16 @@ pub fn predates_backup_request(error: &TransportError) -> bool {
         if *message == TransportError::UnexpectedKind(KIND_ADMIN_BACKUP_REQ).to_string())
 }
 
+/// Whether `error` is a metadata node refusing the read of replica positions
+/// because it predates it: its dispatcher's unknown-kind refusal.
+pub fn predates_replica_positions_read(error: &TransportError) -> bool {
+    matches!(error, TransportError::Protocol(message)
+        if *message == TransportError::UnexpectedKind(
+            KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_REQ
+        )
+        .to_string())
+}
+
 /// Whether metadata refused a promotion report BECAUSE it carries lineage
 /// verdicts (#577), so the same report without them is the one to send.
 ///
@@ -846,6 +868,31 @@ pub fn refuses_holder_release(error: &TransportError) -> bool {
     let undecodable = crate::wire::CodecError::UnknownTag {
         what: "command kind",
         tag: 41,
+    }
+    .to_string();
+    message.starts_with(gate_prefix) || message.contains(&undecodable)
+}
+
+/// Whether metadata refused a renewal because it cannot record the replicas'
+/// positions in it yet, so the renewal without them is the one to send. As
+/// [`refuses_holder_release`], for
+/// [`crate::command::REPLICA_POSITIONS_FEATURE_LEVEL`] and command kind 42.
+pub fn refuses_replica_positions(error: &TransportError) -> bool {
+    let TransportError::Protocol(message) = error else {
+        return false;
+    };
+    let gate = crate::raft::ConsensusError::FeatureNotEnabled {
+        needed: crate::command::REPLICA_POSITIONS_FEATURE_LEVEL,
+        enabled: 0,
+    }
+    .to_string();
+    let gate_prefix = gate
+        .split(" and the cluster runs at")
+        .next()
+        .unwrap_or(&gate);
+    let undecodable = crate::wire::CodecError::UnknownTag {
+        what: "command kind",
+        tag: 42,
     }
     .to_string();
     message.starts_with(gate_prefix) || message.contains(&undecodable)
@@ -1029,6 +1076,20 @@ async fn dispatch_admin(
             let response = handler.read_promotion_attestation(request).await?;
             Ok(VtpmFrame {
                 kind: KIND_ADMIN_READ_PROMOTION_ATTESTATION_RESP,
+                payload: response.encode()?,
+            })
+        }
+        KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_REQ => {
+            let request = read_request(
+                caller,
+                AdminReadRangeReplicaPositionsRequest::decode(&frame.payload),
+            )?;
+            // A read, like the others: node ids and offsets, which a data node
+            // needs when it is a candidate.
+            authorize(authorizer.authorize_read(identity))?;
+            let response = handler.read_range_replica_positions(request).await?;
+            Ok(VtpmFrame {
+                kind: KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_RESP,
                 payload: response.encode()?,
             })
         }
@@ -2000,6 +2061,38 @@ impl AdminClient {
             }
             other => Err(TransportError::UnexpectedKind(other)),
         }
+    }
+
+    /// Linearizable read of what a range's replicas confirmed, as its leaders
+    /// reported it.
+    ///
+    /// A metadata node that predates the read refuses its kind; every other
+    /// member is asked before that is believed, and then it arrives as an error
+    /// [`predates_replica_positions_read`] recognizes.
+    pub async fn read_range_replica_positions(
+        &self,
+        topic_uuid: uuid::Uuid,
+        range_uuid: uuid::Uuid,
+    ) -> TransportResult<AdminReadRangeReplicaPositionsResponse> {
+        let request = VtpmFrame {
+            kind: KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_REQ,
+            payload: AdminReadRangeReplicaPositionsRequest {
+                topic_uuid,
+                range_uuid,
+            }
+            .encode(),
+        };
+        let decode = |frame: VtpmFrame| match frame.kind {
+            KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_RESP => Ok(
+                AdminReadRangeReplicaPositionsResponse::decode(&frame.payload)?,
+            ),
+            KIND_ADMIN_ERROR => Err(TransportError::Protocol(
+                AdminError::decode(&frame.payload)?.message,
+            )),
+            other => Err(TransportError::UnexpectedKind(other)),
+        };
+        self.round_trip_past_older(request, decode, predates_replica_positions_read)
+            .await
     }
 
     /// Read a range's transition chain through a linearizable fence
@@ -3587,6 +3680,56 @@ mod tests {
         assert!(predates_audit_tail_read(&error), "{error}");
     }
 
+    /// As the audit-tail read does, the read of replica positions moves past a
+    /// node that predates it, and says that the tier is older only when every
+    /// node refuses.
+    #[tokio::test]
+    async fn a_replica_positions_read_walks_past_a_node_that_predates_it() {
+        // Released servers answer an unknown request kind with this text.
+        let refusal = "unexpected response kind 38";
+        assert!(predates_replica_positions_read(&TransportError::Protocol(
+            refusal.to_owned()
+        )));
+        let predating = answering(VtpmFrame {
+            kind: KIND_ADMIN_ERROR,
+            payload: AdminError {
+                message: refusal.to_owned(),
+                not_leader: None,
+            }
+            .encode()
+            .unwrap(),
+        })
+        .await;
+        let current = answering(VtpmFrame {
+            kind: KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_RESP,
+            payload: AdminReadRangeReplicaPositionsResponse {
+                range_found: true,
+                feature_level: 11,
+                positions: None,
+                read_at_applied_index: 3,
+            }
+            .encode()
+            .unwrap(),
+        })
+        .await;
+        let (topic, range) = (Uuid::from_u128(1), Uuid::from_u128(2));
+
+        let client = candidates(&[(1, predating), (2, current)]);
+        let read = client
+            .read_range_replica_positions(topic, range)
+            .await
+            .unwrap();
+        assert!(read.range_found && read.positions.is_none());
+
+        let only_old = candidates(&[(1, predating)]);
+        let error = only_old
+            .read_range_replica_positions(topic, range)
+            .await
+            .unwrap_err();
+        assert!(predates_replica_positions_read(&error), "{error}");
+        assert!(!predates_audit_tail_read(&error), "{error}");
+    }
+
     /// A backup holds every name in the metadata and takes room on a voter's
     /// disk. Nobody but an operator gets one, and each answer but a redirect
     /// leaves a record with the request id of the client.
@@ -3818,6 +3961,7 @@ mod tests {
             KIND_ADMIN_READ_PROMOTION_ATTESTATION_REQ,
             KIND_ADMIN_CLUSTER_CHANGE_REQ,
             crate::transport::wire::KIND_ADMIN_READ_AUDIT_TAIL_REQ,
+            KIND_ADMIN_READ_RANGE_REPLICA_POSITIONS_REQ,
         ] {
             let payload = vec![0xff; 65];
             write_frame(&mut stream, &VtpmFrame { kind, payload })
@@ -6195,6 +6339,30 @@ mod tests {
             TransportError::Closed,
         ] {
             assert!(!refuses_holder_release(&other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_of_positions_is_recognized_and_nothing_else_is() {
+        let gate = |needed, enabled| {
+            let error = crate::raft::ConsensusError::FeatureNotEnabled { needed, enabled };
+            TransportError::Protocol(error.to_string())
+        };
+        let level = crate::command::REPLICA_POSITIONS_FEATURE_LEVEL;
+        assert!(refuses_replica_positions(&gate(level, level - 1)));
+        assert!(refuses_replica_positions(&TransportError::Protocol(
+            "unknown command kind tag 42".to_owned()
+        )));
+        for other in [
+            gate(crate::command::HOLDER_RELEASE_FEATURE_LEVEL, 8),
+            TransportError::Protocol("unknown command kind tag 41".to_owned()),
+            TransportError::Protocol(
+                "unauthorized: node aaaaaaaa may not act for bbbbbbbb".to_owned(),
+            ),
+            TransportError::TooLate("it waited for a voter".to_owned()),
+            TransportError::Closed,
+        ] {
+            assert!(!refuses_replica_positions(&other), "{other}");
         }
     }
 

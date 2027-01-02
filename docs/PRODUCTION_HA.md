@@ -1835,7 +1835,10 @@ Short procedures now; expand into a full ops runbook before go-live.
     has more than the candidate. The refusal is
     `lineage_unproven`, or `below_published` if the candidate itself ends below the
     last published boundary. The log names each such replica in `behind`, with what it
-    holds and what it confirmed. Records the replica held above that are not covered:
+    holds and what it confirmed. From v0.14.0, at feature level 12, what the leaders
+    reported with their lease renewals counts as well
+    ([how](operate/lost-replica-disk.md#what-the-leaders-reported-from-v0140)).
+    Records the replica held above that are not covered:
     [the steps and the open cases](operate/lost-replica-disk.md#a-replica-that-comes-back-with-older-records-from-v0134).
 
   Recording the verdicts needs
@@ -1919,6 +1922,13 @@ Short procedures now; expand into a full ops runbook before go-live.
   from the record leaves that node unable to lead. The node reports it as
   `vtop_broker_replica_set_mismatch` 1, which is normal while you work through
   these steps ([VtopReplicaSetMismatch](operate/runbooks.md#vtopreplicasetmismatch)).
+- **Read what metadata recorded of each replica (from v0.14.0):** `vtopctl meta
+  replica-positions --config meta-admin.yaml --topic-uuid T --range-uuid R`
+  shows up to where each replica of the range once confirmed records, and up to
+  where a majority did. It needs feature level 12 to have anything to show, and
+  a leader of v0.14.0 or later with at least one follower. Elections use these
+  positions, and a node that lacks records below the mark does not lead
+  ([what the leaders reported](operate/lost-replica-disk.md#what-the-leaders-reported-from-v0140)).
 - **Restore from DB backup:** restore Postgres PITR → verify object store →
   start the engine (recovery scan re-reconciles) → run the divergence checker.
 - **Promote a range whose lineage cannot be proven (#636) - LAST RESORT,
@@ -1958,7 +1968,11 @@ Short procedures now; expand into a full ops runbook before go-live.
   Everything else is still checked: the named replica must hold the
   boundary the answers prove and the last one that was published (the newest
   `boundary` in `vtopctl meta transitions`; one that ends below it is refused with
-  `below_published`), and a majority must be at or below it (otherwise
+  `below_published`, and so is, from v0.14.0 at feature level 12, one that lacks
+  records below the mark of `vtopctl meta replica-positions`: if those are lost for good,
+  [accept that](operate/lost-replica-disk.md#accept-that-acknowledged-records-are-lost-from-v0140)),
+  and a majority must be at
+  or below it (otherwise
   the refusal names the replica that holds more). Other replicas stand aside for the
   named one.
 

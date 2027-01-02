@@ -436,6 +436,7 @@ mod tests {
                         replica_node_uuid: A,
                         operator: "operator".to_owned(),
                         attested_at_ms: 1,
+                        accepted_mark: None,
                     }),
                 },
                 reported_at_ms: 1,

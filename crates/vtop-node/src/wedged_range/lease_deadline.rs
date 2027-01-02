@@ -193,6 +193,16 @@ impl LeaseMetadata for Answers {
             .await
     }
 
+    async fn read_range_replica_positions(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<Option<RangeReplicaPositionsRecord>> {
+        self.metadata
+            .read_range_replica_positions(topic_uuid, range_uuid)
+            .await
+    }
+
     async fn read_range_transitions(
         &self,
         topic_uuid: Uuid,

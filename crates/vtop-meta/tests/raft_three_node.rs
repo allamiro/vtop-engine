@@ -2210,6 +2210,7 @@ async fn the_promotion_override_never_reaches_a_log_below_level_8() {
             replica_node_uuid: Uuid::from_u128(0x10),
             operator: "oncall".to_owned(),
             attested_at_ms: 0,
+            accepted_mark: None,
         }),
     };
     let unproven_refusal = PromotionOutcome::Refused {

@@ -2082,6 +2082,7 @@ async fn run_leader(
             broker.range(),
         )?)
         .with_refusal_counters(refusals)
+        .with_early_renewals(broker.meta_fencing_epoch().clone())
         .with_led_grant(led_grant);
         agent = Some((
             lease,
@@ -2896,6 +2897,7 @@ async fn run_candidate(
     let agent = agent
         .with_ready_gate(observability.gate.clone())
         .with_lease_view(meta.clone())
+        .with_early_renewals(meta.clone())
         .with_stand_down(Arc::clone(&stand_down));
     // Same derivation as run_leader's (#408): the agent abandons its round on
     // release, so the budget covers the shutdown path's two bounded RPCs —
@@ -5083,6 +5085,31 @@ impl crate::lease_agent::CandidateLocalView for SwitchingLocalView {
             .and_then(|view| view.waits_for_missing_records())
     }
 
+    fn positions_to_report(
+        &self,
+        fencing_epoch: u64,
+    ) -> Option<vtop_broker::confirmed_positions::PositionsReport> {
+        self.delegate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(|view| view.positions_to_report(fencing_epoch))
+    }
+
+    fn positions_reported(
+        &self,
+        fencing_epoch: u64,
+        report: Option<&vtop_broker::confirmed_positions::PositionsReport>,
+    ) {
+        let delegate = self
+            .delegate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(view) = delegate.as_ref() {
+            view.positions_reported(fencing_epoch, report);
+        }
+    }
+
     fn adopt_attested_history(&self, fencing_epoch: u64) -> Result<bool, String> {
         self.delegate
             .read()
@@ -7219,6 +7246,7 @@ pub(crate) mod stream_wait_tests {
                 "vtop_broker_follower_durable_offset",
                 "vtop_broker_follower_lag_records",
                 "vtop_broker_follower_below_catch_up_horizon",
+                "vtop_broker_follower_behind_confirmed",
             ] {
                 assert!(
                     text.lines()

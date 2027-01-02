@@ -119,6 +119,12 @@ pub fn classify(command: &MetadataCommand) -> (CommandClass, Option<Uuid>) {
         | MetadataCommand::RenewRangeLease {
             holder_node_uuid, ..
         }
+        // The same renewal with what the range's replicas confirmed. It says
+        // something of other nodes, as a leader must, and the state machine
+        // takes it only from the node that holds the range at that epoch.
+        | MetadataCommand::RenewRangeLeaseWithPositions {
+            holder_node_uuid, ..
+        }
         // A holder reports on its own grant and nobody else's (#240 item 5):
         // the record is evidence about what THIS node proved, so the only
         // identity that may fill it in is the one it was granted to.
@@ -670,6 +676,62 @@ mod tests {
                 Ok(())
             );
         }
+    }
+
+    /// A renewal with positions is a renewal: a node submits it for its own
+    /// lease only. Accepting lost records is an operator's word, and the replica
+    /// it names may not give it.
+    #[test]
+    fn a_node_renews_with_positions_for_itself_and_accepts_no_loss() {
+        let authz = authorizer(&["operator"]);
+        let operator = AdminIdentity::Named("operator".to_owned());
+        let renewal = MetadataCommand::RenewRangeLeaseWithPositions {
+            env: envelope(),
+            topic_uuid: Uuid::from_u128(20),
+            range_uuid: Uuid::from_u128(21),
+            holder_node_uuid: NODE_A,
+            expected_fencing_epoch: 3,
+            lease_duration_ms: 15_000,
+            holder_log_end: 10,
+            mark: crate::positions::ConfirmedOffset {
+                offset: 10,
+                epoch: 3,
+            },
+            followers: vec![crate::positions::FollowerPosition {
+                node_uuid: NODE_B,
+                confirmed: crate::positions::ConfirmedOffset {
+                    offset: 10,
+                    epoch: 3,
+                },
+            }],
+        };
+        assert_eq!(classify(&renewal), (CommandClass::NodeScoped, Some(NODE_A)));
+        assert_eq!(
+            authz.authorize_command(&AdminIdentity::Node(NODE_A), &renewal),
+            Ok(())
+        );
+        assert!(matches!(
+            authz.authorize_command(&AdminIdentity::Node(NODE_B), &renewal),
+            Err(Refusal::WrongHolder { .. })
+        ));
+
+        let accepts = MetadataCommand::AcceptLostRecords {
+            env: envelope(),
+            topic_uuid: Uuid::from_u128(20),
+            range_uuid: Uuid::from_u128(21),
+            replica_node_uuid: NODE_A,
+            operator: "oncall".to_owned(),
+            accepted_mark: crate::positions::ConfirmedOffset {
+                offset: 10,
+                epoch: 3,
+            },
+        };
+        assert_eq!(classify(&accepts), (CommandClass::ClusterScoped, None));
+        assert!(matches!(
+            authz.authorize_command(&AdminIdentity::Node(NODE_A), &accepts),
+            Err(Refusal::NotAnOperator { .. })
+        ));
+        assert_eq!(authz.authorize_command(&operator, &accepts), Ok(()));
     }
 
     /// Commands added later must be cluster-scoped until someone deliberately

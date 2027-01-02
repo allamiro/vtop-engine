@@ -1,0 +1,392 @@
+//! What metadata recorded of a range's replicas, and what this node does about it
+//! when it stands for election (from v0.14.0, feature level 12).
+//! [`vtop_meta::positions`] has what is recorded, and `crate::confirmed` the
+//! replicas that hold less than they confirmed.
+//!
+//! The answers of a majority say what these replicas hold now. They do not say what
+//! was acknowledged once, and a disk that went back does not know it either. The
+//! record does, up to the last renewal that carried it. So this node reads it after
+//! the fence, when nobody can add to it under an older epoch any more, and measures
+//! its own log against it ([`RangeReplicaPositionsRecord::standing_of`]):
+//!
+//! * It ends below the mark. The mark is part of the published floor, so the
+//!   promotion is refused as one below that.
+//! * It has another record than one that its leader wrote and a majority confirmed
+//!   ([`Objection::Lacks`]). Metadata compares offsets only, so this node has to
+//!   find that. Nothing but an operator who accepts the loss lets it lead, also not
+//!   a plain attestation of its log.
+//! * It has another name for the record at a mark that a later leader stated
+//!   ([`Objection::MayLack`]). A replica of a release before v0.8.0 may have filed
+//!   the same record under another epoch, so that is no proof. But it is what a
+//!   replica looks like whose disk was put back to before its record was replaced.
+//!   It leads once every replica has answered, each with a log that agrees with
+//!   this one and none with more: then nobody has another record. Or an operator
+//!   attests its log. What a digest of the last record would add is not enough: the
+//!   same bytes can have been sent again to another leader, over records that are
+//!   not the same.
+//!
+//! A mark whose epoch is not known is an offset and nothing more. An old copy with
+//! another record at just that offset satisfies it.
+//!
+//! The only replica of a range asks the same before it serves. Nobody else could
+//! have a record that it lacks, so only what is certain holds it back.
+
+use super::{warn_due, Attested, Promoter, Prospect, QuorumProbe};
+use crate::promotion::HeldBy;
+use uuid::Uuid;
+use vtop_broker::fencing_epochs::EpochStart;
+use vtop_meta::{
+    Disagreement, EpochOf, PromotionAttestation, PromotionRefusal, RangeReplicaPositionsRecord,
+    Standing,
+};
+
+/// Why this node does not lead although enough others would vote for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Objection {
+    /// It has another record than an acknowledged one.
+    Lacks(Disagreement),
+    /// It may have, and not every replica has shown that it agrees with it.
+    MayLack(Disagreement),
+}
+
+/// What an operator can do about [`Objection::Lacks`].
+pub(super) const LACKS_REMEDY: &str =
+    "Bring back a replica that holds the records, the last leader if you can. Once one leads, it \
+     fills this node. If no disk has them any more, `vtopctl node accept-lost-records` shows what \
+     is lost and lets an operator give it up (docs/operate/lost-replica-disk.md)";
+
+/// And about [`Objection::MayLack`].
+pub(super) const MAY_LACK_REMEDY: &str =
+    "Bring back the replicas in not_in_agreement. This node leads once every replica answers and \
+     agrees with it. `vtopctl node promote-unproven` for this node ends the wait too, and CAN \
+     LOSE ACKNOWLEDGED RECORDS here: one of those replicas may hold them. Use it only if none of \
+     them can come back (docs/operate/lost-replica-disk.md)";
+
+/// What was recorded, as it was read for one epoch, and how this node's log
+/// compares with it.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Recorded {
+    /// The epoch it was read for, after a majority was fenced at it.
+    as_of: u64,
+    pub(super) positions: Option<RangeReplicaPositionsRecord>,
+    standing: Option<Standing>,
+    /// Where this node's log ended when it was compared.
+    own_end: u64,
+    /// Every replica answered, each with a log that agrees with this node's and
+    /// none with more.
+    everybody_agrees: bool,
+    /// The ones that did not, where the members of the set are known by name.
+    not_in_agreement: Vec<Uuid>,
+}
+
+impl Recorded {
+    pub(super) fn read_for(epoch: u64, positions: Option<RangeReplicaPositionsRecord>) -> Self {
+        Self {
+            as_of: epoch,
+            positions,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn mark(&self) -> Option<u64> {
+        self.positions.as_ref().map(|record| record.mark.offset)
+    }
+
+    /// Compare a log that ends at `own_end`. `own`: its epoch history, `None` if it
+    /// has records and no history.
+    fn compare(&mut self, own_end: u64, own: Option<&[EpochStart]>) {
+        let epoch_of = |offset: u64| {
+            let owner = own?.iter().rev().find(|it| it.start_offset <= offset);
+            owner.map(|owner| owner.epoch)
+        };
+        let epoch_of: Option<EpochOf<'_>> = match own {
+            Some(_) => Some(&epoch_of),
+            None => None,
+        };
+        self.own_end = own_end;
+        self.standing = self
+            .positions
+            .as_ref()
+            .map(|record| record.standing_of(own_end, epoch_of));
+    }
+
+    /// What is against this node, as the last answers had it.
+    pub(super) fn objection(&self) -> Option<Objection> {
+        match self.standing? {
+            Standing::AnotherRecord(found) => Some(Objection::Lacks(found)),
+            Standing::AnotherName(found) if !self.everybody_agrees => {
+                Some(Objection::MayLack(found))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this node's log, which ends at `own_end` now, could lead if every
+    /// other replica agrees with it or not.
+    fn may_lead(&self, own_end: u64, everybody_agrees: bool) -> bool {
+        // It was filled since, and only an election compares it again.
+        if own_end != self.own_end {
+            return true;
+        }
+        match self.standing {
+            Some(Standing::AnotherRecord(_)) => false,
+            Some(Standing::AnotherName(_)) => everybody_agrees,
+            _ => true,
+        }
+    }
+}
+
+impl Objection {
+    /// As metadata records it, and counts it. The first is a node without the
+    /// records up to the mark, like one that ends below it.
+    pub(super) fn reason(self) -> PromotionRefusal {
+        match self {
+            Self::Lacks(_) => PromotionRefusal::BelowPublished,
+            Self::MayLack(_) => PromotionRefusal::LineageUnproven,
+        }
+    }
+
+    pub(super) fn remedy(self) -> &'static str {
+        match self {
+            Self::Lacks(_) => LACKS_REMEDY,
+            Self::MayLack(_) => MAY_LACK_REMEDY,
+        }
+    }
+}
+
+impl std::fmt::Display for Objection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Lacks(found) | Self::MayLack(found)) = self;
+        let Disagreement {
+            offset,
+            recorded,
+            own,
+        } = found;
+        let own = own.map_or("unknown".to_owned(), |epoch| epoch.to_string());
+        write!(
+            f,
+            "its record before offset {offset} is of epoch {own}, and a majority confirmed one of \
+             epoch {recorded} there. "
+        )?;
+        f.write_str(match self {
+            Self::Lacks(_) => {
+                "That is another record, so this node lacks acknowledged ones, and no attestation \
+                 of its log makes up for that"
+            }
+            Self::MayLack(_) => {
+                "The leader that reported it had not written it itself, so that may be two names \
+                 for one record, or this node may lack acknowledged ones"
+            }
+        })
+    }
+}
+
+impl Promoter {
+    /// This node's own epoch history, as its fence at `epoch` found it.
+    pub(super) fn own_history(
+        &self,
+        probe: &dyn QuorumProbe,
+        epoch: u64,
+    ) -> (Vec<EpochStart>, Option<u64>) {
+        let histories = probe.histories(epoch).into_iter();
+        let own = histories
+            .filter(|history| history.node_id == self.node_uuid)
+            .map(|history| (history.epoch_starts, Some(history.next_offset)))
+            .next();
+        own.unwrap_or_default()
+    }
+
+    /// Measure this node against what was recorded, by the `answers` of a fence,
+    /// before any of them was left out.
+    pub(super) fn compare_with_the_record(&mut self, probe: &dyn QuorumProbe, answers: &[HeldBy]) {
+        if self.recorded.positions.is_none() {
+            return;
+        }
+        let Some(own) = answers.iter().find(|answer| answer.node == self.node_uuid) else {
+            self.recorded.standing = None;
+            return;
+        };
+        let (history, end) = self.own_history(probe, self.recorded.as_of);
+        let history = own.is_provable.then_some(history.as_slice());
+        self.recorded.compare(own.offset, history);
+        self.recorded.own_end = end.unwrap_or(own.offset);
+        self.recorded.everybody_agrees =
+            crate::confirmed::is_all_there_is(probe.replication_factor(), own.offset, answers);
+        let agrees = |node: &Uuid| {
+            let mut agreeing = answers
+                .iter()
+                .filter(|answer| answer.is_provable && answer.offset <= own.offset);
+            agreeing.any(|answer| answer.node == *node)
+        };
+        let members = probe.members().unwrap_or_default();
+        self.recorded.not_in_agreement = members.into_iter().filter(|node| !agrees(node)).collect();
+    }
+
+    /// Whether this node could lead by where its log ends and by what was recorded,
+    /// for a look at the replicas: as the last election found it, unless its log
+    /// has changed since.
+    pub(super) fn own_log_may_lead(&self, answers: &[HeldBy], replicas: usize) -> bool {
+        let own = answers.iter().find(|answer| answer.node == self.node_uuid);
+        let Some(own) = own.map(|answer| answer.offset) else {
+            return true;
+        };
+        let everybody_agrees = crate::confirmed::is_all_there_is(replicas, own, answers);
+        self.published_floor.is_none_or(|floor| own >= floor)
+            && self.recorded.may_lead(own, everybody_agrees)
+    }
+
+    /// Whether `live` can be used here. One that accepts a loss is about the mark
+    /// that the operator was shown, and records may have been confirmed after that.
+    pub(super) fn covers_the_mark(&self, live: &PromotionAttestation) -> bool {
+        let recorded = self.recorded.mark().unwrap_or(0);
+        live.accepted_mark
+            .is_none_or(|accepted| accepted.offset >= recorded)
+    }
+
+    /// Whether an operator named this node, by a word that helps against what
+    /// refused it. `lacks_records`: only the acceptance of a loss does.
+    pub(super) async fn is_helped(&self, lacks_records: bool) -> bool {
+        let Ok(Some(live)) = self.read_live_attestation().await else {
+            return false;
+        };
+        live.replica_node_uuid == self.node_uuid
+            && self.covers_the_mark(&live)
+            && (!lacks_records || live.accepted_mark.is_some())
+    }
+
+    /// Refuse the promotion at `fencing_epoch` for what was recorded, and let
+    /// another replica go first: it may be the one that has the records.
+    pub(super) async fn refuse_by_the_record(&mut self, fencing_epoch: u64, objection: Objection) {
+        let reason = objection.reason();
+        // Not in every round. While the range waits, the line about the campaign that
+        // is withheld says the same.
+        if warn_due(&format!("refused-by-the-record-{}", self.range_uuid)) {
+            tracing::warn!(
+                range = %self.range_uuid,
+                node = %self.node_uuid,
+                fencing_epoch,
+                reason = reason.as_str(),
+                not_in_agreement = ?self.recorded.not_in_agreement,
+                "refusing promotion: {objection}. {}",
+                objection.remedy()
+            );
+        }
+        self.stand_aside = true;
+        self.refused_epoch = Some(fencing_epoch);
+        self.evidence = Some(vtop_meta::PromotionOutcome::Refused { reason });
+        self.report_refusal(fencing_epoch).await;
+        self.suspended(fencing_epoch);
+    }
+
+    /// What keeps the only replica of a range from serving: it ends below the mark,
+    /// or has another record there.
+    fn lacks_alone(&self) -> bool {
+        matches!(
+            self.recorded.standing,
+            Some(Standing::EndsBelow { .. } | Standing::AnotherRecord(_))
+        )
+    }
+
+    /// The promotion of a range of one asks nobody, and metadata is told no offset.
+    /// So this is where it shows that its disk went back, before it writes other
+    /// records in the place of the lost ones. `false`: it does not lead now.
+    pub(super) async fn alone_holds_what_is_recorded(&mut self, fencing_epoch: u64) -> bool {
+        let Some(source) = self.floor.clone() else {
+            return true;
+        };
+        let read = match self.within_round(source.read_positions()).await {
+            Some(read) => read,
+            None => Err("the round's budget ran out".to_owned()),
+        };
+        let positions = match read {
+            Ok(positions) => positions,
+            Err(error) => {
+                if warn_due(&format!("recorded-mark-unread-{}", self.range_uuid)) {
+                    tracing::warn!(
+                        range = %self.range_uuid,
+                        fencing_epoch,
+                        %error,
+                        "refusing promotion this round: metadata did not say up to where this \
+                         range's records were acknowledged, so this node cannot tell whether it \
+                         still has them"
+                    );
+                }
+                self.cut_short = Some(fencing_epoch);
+                self.quorum_miss = true;
+                self.suspended(fencing_epoch);
+                return false;
+            }
+        };
+        self.recorded = Recorded::read_for(fencing_epoch, positions);
+        if self.recorded.positions.is_none() {
+            return true;
+        }
+        // Without a view of its log it has shown nothing.
+        let (end, history) = self.local_view.as_ref().map_or((0, Vec::new()), |view| {
+            (view.local_committed_offset(), view.epoch_starts())
+        });
+        let own = (!history.is_empty()).then_some(history.as_slice());
+        self.recorded.compare(end, own);
+        self.recorded.everybody_agrees = true;
+        if !self.lacks_alone() {
+            return true;
+        }
+        if let Attested::Mine(live) = self.read_attestation(fencing_epoch).await {
+            if let Some(accepted) = live.accepted_mark {
+                tracing::warn!(
+                    range = %self.range_uuid,
+                    fencing_epoch,
+                    log_end = end,
+                    accepted_mark = accepted.offset,
+                    attestation = %live.attestation_id,
+                    operator = %live.operator,
+                    "an operator accepted that acknowledged records are lost: this range goes on \
+                     with what this node holds"
+                );
+                return true;
+            }
+        }
+        if let Some(objection) = self.recorded.objection() {
+            self.refuse_by_the_record(fencing_epoch, objection).await;
+            return false;
+        }
+        if warn_due(&format!("refused-by-the-record-{}", self.range_uuid)) {
+            tracing::warn!(
+                range = %self.range_uuid,
+                node = %self.node_uuid,
+                fencing_epoch,
+                reason = PromotionRefusal::BelowPublished.as_str(),
+                log_end = end,
+                acknowledged_through = self.recorded.mark(),
+                "refusing promotion: this node's log ends at log_end, and records up to \
+                 acknowledged_through were acknowledged. Its disk is an older copy, or lost what \
+                 it had synced. {LACKS_REMEDY}"
+            );
+        }
+        self.stand_aside = true;
+        self.refused_epoch = Some(fencing_epoch);
+        self.evidence = Some(vtop_meta::PromotionOutcome::Refused {
+            reason: PromotionRefusal::BelowPublished,
+        });
+        self.report_refusal(fencing_epoch).await;
+        self.suspended(fencing_epoch);
+        false
+    }
+
+    /// [`Self::prospect`] for a range of one. Its log does not change while nobody
+    /// leads, so only an operator can end what refused it.
+    pub(super) async fn prospect_alone(&self) -> Prospect {
+        if !self.lacks_alone() {
+            return Prospect::Unknown;
+        }
+        match self.is_helped(true).await {
+            true => Prospect::Promising,
+            false => Prospect::Refusal(PromotionRefusal::BelowPublished),
+        }
+    }
+
+    /// Who has not shown agreement, for the line that says why this node waits.
+    pub(super) fn not_in_agreement(&self) -> &[Uuid] {
+        &self.recorded.not_in_agreement
+    }
+}

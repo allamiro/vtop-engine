@@ -37,6 +37,7 @@ pub mod command;
 pub mod directory_lock;
 pub mod keys;
 pub mod placement;
+pub mod positions;
 pub mod raft;
 pub mod state;
 pub mod storage;
@@ -57,7 +58,8 @@ pub use command::{
     MAX_LEASE_DURATION_MS, MAX_NODE_ADDR_BYTES, MAX_RELEASE_BYTES, MAX_TIER_BACKEND_ID_BYTES,
     MAX_TIER_OBJECT_URI_BYTES, MAX_TIER_VERSION_ID_BYTES, MAX_TRANSITION_QUORUM,
     MEMBERSHIP_INTENT_FEATURE_LEVEL, NODE_VERSION_REPORTS_FEATURE_LEVEL,
-    PROMOTE_UNPROVEN_FEATURE_LEVEL, SUPPORTED_FEATURE_LEVEL, TRANSITION_FOLDING_FEATURE_LEVEL,
+    PROMOTE_UNPROVEN_FEATURE_LEVEL, REPLICA_POSITIONS_FEATURE_LEVEL, SUPPORTED_FEATURE_LEVEL,
+    TRANSITION_FOLDING_FEATURE_LEVEL,
 };
 pub use keys::{
     validate_group_name, validate_topic_name, MetaKey, MetaNodeId, MAX_GROUP_NAME_BYTES,
@@ -66,6 +68,11 @@ pub use keys::{
 pub use placement::{
     rendezvous_score, select_replicas, PlacementCandidate, PlacementError,
     DEFAULT_PLACEMENT_WEIGHT, MAX_FAILURE_DOMAIN_BYTES, MAX_REPLICAS, MIN_PLACEMENT_WEIGHT,
+};
+pub use positions::{
+    ConfirmedOffset, Disagreement, EpochOf, FollowerPosition, PositionReport,
+    RangeReplicaPositionsRecord, RecordedOffset, RecordedPosition, Standing,
+    MAX_RECORDED_POSITIONS, MAX_REPORTED_FOLLOWERS,
 };
 pub use raft::{
     start_meta_node, CommitReceipt, Consensus, ConsensusError, ConsensusResult, MemberVersionProbe,

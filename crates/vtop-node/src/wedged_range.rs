@@ -55,7 +55,8 @@ use vtop_meta::{
     AdminLeaseView, AdminProposeResponse, AdminReadRangeLeaseResponse,
     AdminReadRangeTransitionsResponse, AdminTransitionView, AnswerLineage, MetaKey,
     MetaStateMachine, MetaValue, MetadataCommand, MetadataResponse, PromotionOutcome, RangeRecord,
-    TransitionOutcome, TransportResult, WireLogId, SUPPORTED_FEATURE_LEVEL,
+    RangeReplicaPositionsRecord, TransitionOutcome, TransportResult, WireLogId,
+    SUPPORTED_FEATURE_LEVEL,
 };
 use vtop_protocol::{ProduceRecord, RangeIdentity, ReplicaAppendRequest, MAX_REPLICA_EPOCH_STARTS};
 
@@ -64,6 +65,7 @@ mod full_history;
 mod inherited_records;
 mod lease_deadline;
 mod missing_records;
+mod recorded_mark;
 mod restored_disk;
 mod used_epochs;
 
@@ -241,6 +243,19 @@ impl Metadata {
         }
     }
 
+    /// The lease is given up, whoever holds it. Nothing if nobody does.
+    pub(crate) fn release(&self) {
+        self.apply(&MetadataCommand::ReleaseRangeLease {
+            env: CommandEnvelope {
+                request_id: Uuid::new_v4(),
+                issued_at_ms: wall_ms(),
+            },
+            topic_uuid: TOPIC,
+            range_uuid: RANGE,
+            expected_fencing_epoch: self.range().fencing_epoch,
+        });
+    }
+
     pub(crate) fn cut_off(&self, cut_off: bool) {
         self.cut_off.store(cut_off, Ordering::SeqCst);
     }
@@ -259,7 +274,7 @@ impl Metadata {
         (index, applied.state.apply(index, command))
     }
 
-    fn read<T>(&self, read: impl FnOnce(&MetaStateMachine, u64) -> T) -> T {
+    pub(crate) fn read<T>(&self, read: impl FnOnce(&MetaStateMachine, u64) -> T) -> T {
         let applied = self.applied.lock().unwrap();
         read(&applied.state, applied.index)
     }
@@ -364,6 +379,19 @@ impl LeaseMetadata for Metadata {
                 read_at_applied_index,
             },
         ))
+    }
+
+    async fn read_range_replica_positions(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<Option<RangeReplicaPositionsRecord>> {
+        self.reached()?;
+        Ok(self.read(|state, _| {
+            state
+                .range_replica_positions(topic_uuid, range_uuid)
+                .cloned()
+        }))
     }
 
     async fn read_range_transitions(

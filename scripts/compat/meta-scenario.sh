@@ -108,7 +108,7 @@ if [[ "$LEVEL" == max ]]; then
   # The highest level this writer accepts: each release refuses a raise above
   # the level it supports (its vtopctl before proposing, its state machine
   # when applying), so go down from above any level there is.
-  for candidate in 12 11 10 9 8 7 6 5 4; do
+  for candidate in 13 12 11 10 9 8 7 6 5 4; do
     next_rid
     if "$CTL" --json meta enable-features --level "$candidate" --request-id "$RID" \
       --config "$WORKDIR/admin.yaml" > "$WORKDIR/logs/ctl.out" 2> "$WORKDIR/logs/ctl.err" \

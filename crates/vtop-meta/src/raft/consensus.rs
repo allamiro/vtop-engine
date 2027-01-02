@@ -26,9 +26,9 @@ use crate::transport::wire::{
 use crate::transport::wire::{
     AdminGroupCursorView, AdminLeaseView, AdminRangeReplicaSetView, AdminReadGroupCursorResponse,
     AdminReadPromotionAttestationResponse, AdminReadRangeLeaseResponse,
-    AdminReadRangeReplicaSetResponse, AdminReadRangeTransitionsResponse,
-    AdminReadSegmentPlacementResponse, AdminRebalanceIntentView, AdminSegmentView,
-    AdminTransitionView, MAX_TRANSITIONS_PER_READ,
+    AdminReadRangeReplicaPositionsResponse, AdminReadRangeReplicaSetResponse,
+    AdminReadRangeTransitionsResponse, AdminReadSegmentPlacementResponse, AdminRebalanceIntentView,
+    AdminSegmentView, AdminTransitionView, MAX_TRANSITIONS_PER_READ,
 };
 use async_trait::async_trait;
 use openraft::Raft;
@@ -1420,6 +1420,58 @@ impl AdminReadPromotionAttestation for OpenraftConsensus {
     }
 }
 
+/// Linearizable read of what a range's replicas confirmed, its own trait as
+/// the other reads are.
+#[async_trait]
+pub trait AdminReadRangeReplicaPositions: Send + Sync {
+    async fn read_range_replica_positions(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> ConsensusResult<AdminReadRangeReplicaPositionsResponse>;
+}
+
+#[async_trait]
+impl AdminReadRangeReplicaPositions for OpenraftConsensus {
+    async fn read_range_replica_positions(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> ConsensusResult<AdminReadRangeReplicaPositionsResponse> {
+        let Some(store) = self.store.as_ref() else {
+            return Err(ConsensusError::Message(
+                "this node was built without applied state and cannot serve reads".to_owned(),
+            ));
+        };
+        // Fence FIRST, as every admin read does. A lagging copy has a lower
+        // mark, and a candidate that compares itself with that one could miss
+        // records that were acknowledged.
+        self.raft
+            .ensure_linearizable()
+            .await
+            .map_err(classify_read_error)?;
+        store.with_storage(|storage| {
+            let read_at_applied_index = storage.last_applied();
+            let state = storage.state();
+            let range_found = matches!(
+                state.record(&MetaKey::Range {
+                    topic_uuid,
+                    range_uuid,
+                }),
+                Some(MetaValue::Range(_))
+            );
+            Ok(AdminReadRangeReplicaPositionsResponse {
+                range_found,
+                feature_level: state.feature_level(),
+                positions: state
+                    .range_replica_positions(topic_uuid, range_uuid)
+                    .cloned(),
+                read_at_applied_index,
+            })
+        })
+    }
+}
+
 /// Linearizable range-lease read, kept as its own trait so the consensus
 /// façade stays the narrow propose/status interface it was.
 #[async_trait]
@@ -1929,6 +1981,19 @@ impl AdminHandler for OpenraftConsensus {
         request: crate::transport::wire::AdminReadPromotionAttestationRequest,
     ) -> TransportResult<AdminReadPromotionAttestationResponse> {
         AdminReadPromotionAttestation::read_promotion_attestation(
+            self,
+            request.topic_uuid,
+            request.range_uuid,
+        )
+        .await
+        .map_err(to_transport_error)
+    }
+
+    async fn read_range_replica_positions(
+        &self,
+        request: crate::transport::wire::AdminReadRangeReplicaPositionsRequest,
+    ) -> TransportResult<AdminReadRangeReplicaPositionsResponse> {
+        AdminReadRangeReplicaPositions::read_range_replica_positions(
             self,
             request.topic_uuid,
             request.range_uuid,

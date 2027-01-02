@@ -188,6 +188,7 @@ fn what_ends_a_position() {
         replica_node_uuid: B,
         operator: "ops".to_owned(),
         attested_at_ms: 0,
+        accepted_mark: None,
     };
     let of_an_operator = promoted(6, B, 7, answers(&[(B, 7), (C, 7)]), Some(attestation));
     let mut without_verdicts = answers(&[(B, 7), (C, 7)]);
