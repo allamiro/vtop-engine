@@ -25,7 +25,7 @@
 use crate::lease_agent::{
     virtual_clock, CandidateLocalView, Enough, EpochAnswer, KnownReplicas, LeaseAgent,
     LeaseAgentConfig, LeaseMetadata, LeasePublisher, LedGrant, PeekedReplica, PromotionRefusals,
-    QuorumProbe, ReplicaPeek, BLIND_CAMPAIGN_FIRST,
+    QuorumProbe, ReplicaPeek, StandDownSignal, BLIND_CAMPAIGN_FIRST,
 };
 use crate::promotion::{fenced_lineage, ReplicaProbe};
 use std::io::Write;
@@ -37,6 +37,7 @@ use uuid::Uuid;
 use vtop_broker::fencing_epochs::{EpochStart, FencingEpochJournal};
 use vtop_broker::inherited::{FencedHistory, Rival};
 use vtop_broker::lease_term::LeaseTerm;
+use vtop_broker::missing_records::MissingRecords;
 use vtop_broker::replication::{
     held_epoch_in, ClusterCommittedOffset, HighestEpoch, InProcessFollower,
 };
@@ -60,6 +61,8 @@ mod five_replicas;
 mod full_history;
 mod inherited_records;
 mod lease_deadline;
+mod missing_records;
+mod restored_disk;
 mod used_epochs;
 
 const SEED: u64 = 0x5eed_0727;
@@ -113,6 +116,8 @@ pub(crate) struct Metadata {
     records_nothing: AtomicBool,
     /// Whether it answers no question about the grants it has made.
     tells_no_grants: AtomicBool,
+    /// How often it still tells which replica an operator named.
+    tells_attestations: AtomicU64,
     /// Whether the next grant is applied and its answer lost, and the client
     /// tells the agent to make the request again.
     loses_a_grant: AtomicBool,
@@ -136,6 +141,7 @@ impl Metadata {
             cut_off: AtomicBool::default(),
             records_nothing: AtomicBool::default(),
             tells_no_grants: AtomicBool::default(),
+            tells_attestations: AtomicU64::new(u64::MAX),
             loses_a_grant: AtomicBool::default(),
             holds_back: tokio::sync::watch::Sender::new(None),
             grants_asked: Mutex::default(),
@@ -330,6 +336,11 @@ impl LeaseMetadata for Metadata {
         topic_uuid: Uuid,
         range_uuid: Uuid,
     ) -> TransportResult<AdminReadPromotionAttestationResponse> {
+        let left = self.tells_attestations.load(Ordering::SeqCst);
+        if left == 0 {
+            return Err(TransportError::Closed);
+        }
+        self.tells_attestations.store(left - 1, Ordering::SeqCst);
         Ok(self.read(
             |state, read_at_applied_index| AdminReadPromotionAttestationResponse {
                 range_found: true,
@@ -524,6 +535,10 @@ impl QuorumProbe for Plane {
 
     fn candidate_mark(&self) -> Option<u64> {
         up(&self.replicas, self.me).and_then(|own| own.seen_mark())
+    }
+
+    fn waits_for_missing_records(&self) -> Option<(MissingRecords, Duration)> {
+        up(&self.replicas, self.me).and_then(|own| own.waits_for_missing_records())
     }
 
     async fn known_epochs(&self, budget: Option<Duration>, enough: Enough<'_>) -> Vec<EpochAnswer> {
@@ -780,6 +795,13 @@ impl Cluster {
 
     fn start_agent(&mut self, node: usize, probe: Option<Arc<dyn QuorumProbe>>) {
         let replica = self.open_replica(node);
+        // As `data_node` has it.
+        let view = replica.meta_fencing_epoch().clone();
+        view.another_node_can_lead();
+        let stand_down = Arc::new(StandDownSignal::new());
+        // Ends with the agent, as its owner.
+        let mut beside_it = tokio::task::JoinSet::new();
+        beside_it.spawn(Arc::clone(&stand_down).raise_when_it_gives_way(view.clone()));
         let agent = LeaseAgent::over(
             Arc::clone(&self.metadata) as Arc<dyn LeaseMetadata>,
             self.config,
@@ -794,6 +816,8 @@ impl Cluster {
             probe,
         )
         .expect("a valid lease configuration")
+        .with_lease_view(view)
+        .with_stand_down(stand_down)
         .with_refusal_counters(Arc::clone(&self.refusals[node]))
         .with_led_grant(self.led_grant_in.map(|dir| {
             let env = self.disks[node].env(SEED);
@@ -801,7 +825,10 @@ impl Cluster {
         }));
         let (release, released) = tokio::sync::watch::channel(false);
         self.releases.push(release);
-        self.agents[node] = Some(tokio::spawn(agent.run(released)));
+        self.agents[node] = Some(tokio::spawn(async move {
+            let _beside_it = beside_it;
+            agent.run(released).await
+        }));
     }
 
     /// Start `node` as a follower: it adopts every epoch metadata grants, as
@@ -832,22 +859,29 @@ impl Cluster {
     /// too. A head start alone would not do: a node that hears nobody does not
     /// campaign, so until `first` leads the others follow.
     async fn led_first_by(&mut self, first: usize) -> Led {
+        let led = self.led_by(first, 0).await;
+        assert_eq!((led.node, led.fencing_epoch), (first, 1), "precondition");
+        led
+    }
+
+    /// The same for a range that was led at `epoch`, with every replica down.
+    async fn led_by(&mut self, first: usize, epoch: u64) -> Led {
         let others = (0..3).filter(|node| *node != first);
         for node in others.clone() {
             self.start_follower(node, 0);
         }
         self.start(first);
         let led = self
-            .leader_after(0, 2 * self.config.lease_duration)
+            .leader_after(epoch, 2 * self.config.lease_duration)
             .await
-            .expect("a fresh range with every replica up has a leader");
+            .expect("a range with every replica up has a leader");
         for node in others {
             self.kill(node).await;
             self.start(node);
         }
         // They read who leads, and take its records.
         tokio::time::sleep(2 * self.config.poll_interval).await;
-        assert_eq!((led.node, led.fencing_epoch), (first, 1), "precondition");
+        assert_eq!(led.node, first, "precondition");
         led
     }
 

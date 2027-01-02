@@ -23,6 +23,9 @@ x509-parser = { workspace = true }
 [dev-dependencies]
 rcgen = { workspace = true }
 tempfile = { workspace = true }
+# `test-util` enables tokio::time::pause(): how long a node leaves its range to
+# others is tested on a paused clock.
+tokio = { workspace = true, features = ["test-util"] }
 
 # The group-commit coordinator's model test (#752): built only with
 # `RUSTFLAGS="--cfg vtop_loom"`, which swaps the coordinator's Mutex, Condvar

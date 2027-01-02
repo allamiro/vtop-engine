@@ -2520,14 +2520,20 @@ where `vtop_broker_lease_active` is 1) names the follower by node UUID.
 | [VtopEpochHistoryBroken](#vtopepochhistorybroken) names it | It answers without a history, so no leader connects it | Repair it from the range's leader. It never recovers by itself, with or without free space |
 | The leader logs that it `refused a catch-up append`, again and again | It refuses the records it is missing, and stays behind | Rebuild it ([VtopFollowerDisconnected](#vtopfollowerdisconnected)) |
 | The leader logs that it `has to compare` records of the follower `with its own` and could not read them, again and again | The leader compares what the follower holds above its last acknowledged record before it counts it, and cannot read its own log there. The follower stays out | Look for a disk error on the leader first. If the leader's disk is sound, rebuild the follower ([VtopFollowerDisconnected](#vtopfollowerdisconnected)) |
-| The leader's log says that this leader is `missing acknowledged records`, by itself or in the reason why the follower `refused a comparison` | The follower holds an acknowledged record, and the leader has none or another one at that offset. The follower keeps its own and stays out | Do not rebuild the follower from this leader. Keep every directory as it is, because each side can hold acknowledged records that the other lacks. Then follow the steps below this table |
+| The leader's log says that this leader is `missing acknowledged records`, by itself or in the reason why the follower `refused a comparison` | The follower holds an acknowledged record, and the leader has none or another one at that offset. The follower keeps its own and stays out. In releases after v0.13.3 a leader that has none there, and has written nothing since, stops by itself in most cases, and its line says so. The replica with the records can lead next | If the line says that the leader stopped, and the range has a leader again, nothing. Otherwise do not rebuild the follower from this leader. Keep every directory as it is, because each side can hold acknowledged records that the other lacks. Then follow the steps below this table |
 | The leader logs that the follower `refused a comparison` for another reason, again and again | The follower cannot read its own log there, or cannot cut what differs. The reason is in the line | Look for a disk error on the follower. If it goes on, rebuild the follower ([VtopFollowerDisconnected](#vtopfollowerdisconnected)) |
 | It was just repaired or copied, or it led on a release before v0.13.0 and was killed, or led on one before v0.12.8, and nothing in the log is wrong | It has no stored mark, or an old one, so the leader compares all it holds above that, once, before it counts it. 100 GB take about 15 to 20 minutes or more (by arithmetic, see [known limitations](../reference/limitations.md)) | Wait. The follower's disk is read and its network traffic is high meanwhile |
 | `vtop_broker_follower_below_catch_up_horizon` is 1 for it | Retention reclaimed the records it lacks | Rebuild it from the leader, with the command in [VtopFollowerDisconnected](#vtopfollowerdisconnected) |
 | `vtop_broker_follower_connected` goes back and forth between 0 and 1 for it | It is dropped at each append, and stays behind | See [VtopFollowerDisconnected](#vtopfollowerdisconnected) before you rebuild it |
 | None of these | The network, or certificates | Read the leader's log for the dial or handshake error |
 
-**When the leader is the one missing records.** Both sides can hold acknowledged
+**When the leader is the one missing records.** First read its log line. In
+releases after v0.13.3 it can say that this node `has stopped serving the range`:
+then start the replica that holds the records, if it is not up, and [wait for it to
+lead](lost-replica-disk.md#the-leader-itself-lost-records). The rest of this section
+is for a leader that went on.
+
+Both sides can hold acknowledged
 records at the same offsets: the follower those that the leader lost, and the
 leader and another follower those that were written there since. Only one side
 can go on, and what the other one wrote from the first difference on is not
@@ -2553,7 +2559,16 @@ repair` copies only from the node that leads:
 1. Where the leader is elected (the nodes have a `lease` block), stop the
    leader's node. Another replica takes the lease. `vtopctl meta range-lease` has
    to name the one that holds the records. If it names another one, rebuild
-   nothing yet.
+   nothing yet. If nobody takes it, first see that the one you chose runs, is a
+   candidate (`role: candidate`) and reaches metadata and the other replicas. Then
+   read why its promotion is refused: its log and
+   [VtopRangeWithoutLeader](#vtoprangewithoutleader) say what to do. If the
+   others hold records that were written since, it cannot prove that its log and
+   theirs agree, and more time does not help. The last resort is then [`vtopctl node
+   promote-unproven`](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)
+   for the one you chose. It gives up every record that this replica does not hold,
+   so first have a copy of every directory. It is refused all the same if too many of
+   the others hold more records than the one you named.
 2. Where the roles are fixed (`role: leader` and `role: follower`), stop every
    node of the range. In the config of the replica that holds the records, set
    `role: leader`, the other nodes as `followers`, and the leader's
@@ -2631,6 +2646,7 @@ serve. `vtopctl meta range-lease --config <meta client yaml> --topic-uuid ...
 | What you find | What it is | What to do |
 |---|---|---|
 | `vtop_broker_campaign_withheld` is 1 | This replica could ask for the lease and holds back | Its WARN line "this replica is not campaigning" gives the `reason` and `next_campaign_in_seconds`. Remove the reason; it then campaigns by itself. From v0.13.0 the line can name the replicas in `not_heard` instead: start those that still have their disk |
+| That line says that, when this replica led, another one held acknowledged records that it lacks (in releases after v0.13.3) | It gave the range up, so that the replica with the records can lead. It asks again after 5 minutes, or once it has them | Start the replica that the line names, on the disk it had. If that takes longer than 5 minutes, stop this node, and start it again only when the range has a leader: after that time, and after a restart, which forgets the wait, it can lead again without those records. To give them up at once, copy every directory aside, and name the replica that is to lead with `vtopctl node promote-unproven`. It has to run as a candidate (`role: candidate`) ([the leader itself lost records](lost-replica-disk.md#the-leader-itself-lost-records)) |
 | That line names a replica in `cannot_tell`, or a node's log says that its file `fencing-epochs.leader` `cannot be read` (from v0.13.0) | The file may name an epoch that was used, so this replica does not count when another asks before it takes the lease. `vtop_broker_log_failing{operation="leader_history"}` is 1 on it | Start the replica that is down, on the disk it had. The range then has a leader, which writes the file anew. Only if that replica is lost for good, use `vtopctl node promote-unproven` ([the last resort](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)). It loses every record that the replica it names does not hold. If the file can be read, the replica's epoch history is broken: [VtopEpochHistoryBroken](#vtopepochhistorybroken) |
 | That reason is `replica_set_mismatch`, or a WARN line says the "configured replica set is not the one metadata recorded" | The node counts a majority of the wrong set. No refusal is counted for it | Configure the node with the recorded set (`vtopctl meta replica-set` prints it) and restart it on the disk it has, or correct the record ([change a range's replica set](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)) |
 | That reason is `metadata_unavailable`, or lines say that metadata does not answer | Without metadata no replica can take or keep the lease | Bring the metadata nodes back, each with the disk it had (a lost metadata voter is replaced through [membership change](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)). One whose disk is full ends its process, again after each start, until there is room ([VtopMetaRaftStopped](#vtopmetaraftstopped)). Then exactly one of them should report `vtop_meta_raft_state{state="leader"}` 1 |
@@ -2914,7 +2930,7 @@ replica answered:
 | `reason` | What it means | What to do |
 |---|---|---|
 | `quorum_unavailable` | Too few replicas answered | Bring the missing nodes back, except one whose disk was lost, replaced or restored from a copy: do not start that one, follow [a replica's disk was lost](lost-replica-disk.md) |
-| `lineage_unproven` | Enough answered, but too few of the answers count, above all where the others cannot check the epoch history. The WARN line says which replica and why. Unless one of them waits for its disk, this does not clear by itself | Bring back a replica that has its records and an intact history first, on the disk it had. Once the range has a leader again, repair the broken ones from that leader, with `--seal-tail` ([VtopEpochHistoryBroken](#vtopepochhistorybroken)). Only the leader serves a repair, and it need not be the replica you brought back |
+| `lineage_unproven` | Enough answered, but too few of the answers count: the others cannot check the epoch history, or (#727) a replica is empty, or, from v0.13.4, holds less than metadata knows it held. The WARN line says which replica and why, and names the last two in `without_records` and `behind`. For those, bring back a replica that holds the records, the last leader if it still has the disk it had, and run it as a candidate (`role: candidate`), because a fixed follower never asks for the lease; once it leads, it fills them (the steps for [an empty replica](lost-replica-disk.md#a-replica-that-comes-back-empty-from-v0123) and for [one with older records](lost-replica-disk.md#a-replica-that-comes-back-with-older-records-from-v0134)). Unless one of them waits for its disk, this does not clear by itself | Bring back a replica that has its records and an intact history first, on the disk it had. Once the range has a leader again, repair the broken ones from that leader, with `--seal-tail` ([VtopEpochHistoryBroken](#vtopepochhistorybroken)). Only the leader serves a repair, and it need not be the replica you brought back |
 | `candidate_behind_voters`, `leader_behind`, `below_published` | This replica is missing records that another one, or the metadata, says were committed | Bring back the replica that holds them, on the disk it had; it will lead. If that disk is lost, stop and read [a replica's disk was lost](lost-replica-disk.md) |
 
 If no replica is left with an intact history, read "Promote a range whose

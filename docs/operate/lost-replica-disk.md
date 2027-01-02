@@ -3,7 +3,8 @@
 This page is for the cluster plane: a range replicated over three data nodes
 (a leader and two followers). It says what the cluster promises about
 acknowledged records, what that promise assumes about each node's disk, and what to
-do on any release up to v0.13.3 when a disk is lost, replaced or comes back empty.
+do on any release when a disk is lost, replaced, or comes back empty or with older
+records.
 
 It does not apply to the archive engine, to a single-replica range, or to a
 metadata node (a lost metadata voter is replaced through
@@ -20,15 +21,19 @@ later elect a leader, and the new leader holds it.
 
 That reasoning assumes one thing about each replica: **when it comes back, it has
 the storage it had synced.** A replica that says "I hold records up to 100" must
-still hold them. The cluster has no other record of what a replica acknowledged.
+still hold them. The cluster has one other record of it, and not a complete one:
+metadata keeps what each replica answered when a leader was last elected.
 
 A disk that is lost, replaced, or restored from an older copy breaks the
 assumption. The node starts, holds fewer records than it acknowledged, and says
 so honestly (an empty replica answers 0), but the election still counts that
 answer as a valid vote. **In every release up to and including v0.12.2, losing a
-replica's disk is not covered by the promise.** Releases from v0.12.3 cover one
-case of it, [a replica that comes back empty](#a-replica-that-comes-back-empty-from-v0123).
-The rest is still a limit, and the steps on this page apply to every release.
+replica's disk is not covered by the promise.** Two cases of it are covered since:
+[a replica that comes back empty](#a-replica-that-comes-back-empty-from-v0123) from
+v0.12.3 on, and
+[one that comes back with older records](#a-replica-that-comes-back-with-older-records-from-v0134)
+from v0.13.4 on, as long as it holds less than metadata knows it held. The rest is still
+a limit, and the steps on this page apply to every release.
 Since v0.12.2 a node whose segment files were deleted, while its small files
 stayed, refuses to start
 ([#1078](https://github.com/allamiro/vtop-engine/pull/1078)).
@@ -47,7 +52,91 @@ It takes all of: a replica that lost its disk and is running, the leader down
 before that replica has caught up, and a candidate that was behind. If the leader
 returns first, or the empty replica is kept stopped, nothing is lost: the leader
 holds the records. A replica that is refilling is as risky as an empty one: at
-offset 5, its vote misleads in the same way.
+offset 5, its vote misleads in the same way. From v0.13.4 it does not count until it
+holds again what metadata knows it held, which can be less than it did hold
+([details](#a-replica-that-comes-back-with-older-records-from-v0134)).
+
+### The leader itself lost records
+
+The leader can be the replica that lacks acknowledged records: its own disk went
+back to an older copy, or it was elected with the vote of a replica whose disk
+did. In releases up to v0.13.3 it goes on. When a follower that holds the records
+connects, the leader logs that it is `missing acknowledged records`, keeps that
+follower out, and with its other follower acknowledges new records at the offsets
+of the lost ones.
+
+In later releases a leader that finds this stops, unless it knows a reason why the
+replica with the records could not lead. That replica can still lead as long as
+nothing was written since the leader lost them:
+
+- It acknowledges nothing more, hands the lease back, and does not ask for it
+  again for 5 minutes, or until it has the records.
+- For as long, it gives no vote to a replica whose log ends before those records.
+  So the next leader is the replica that holds them, or one that has as many.
+- The others then take the records from the new leader. Nobody has to do
+  anything, unless retention on it has removed the next record that one of them
+  needs. No append can catch that one up, so writes stay refused if too few others
+  are left for a majority. `vtop_broker_follower_below_catch_up_horizon` is 1 for it
+  on the new leader. Rebuild it from there (steps below).
+
+Otherwise it goes on, as before, and its log says why.
+
+**What you see.** The log line says what was found, at which epoch the leader
+stopped, and for how long. `vtop_broker_campaign_withheld` is 1 on it while the
+range has no leader.
+
+**What to do.** Nothing, if the range has a leader again. If it has none, the
+replica with the records is down or cannot be reached. Start it within those 5
+minutes, on the disk it had. If you need longer, stop the node that wrote the
+line, and start it again only when the range has a leader. A restart makes a node
+forget the wait, so one that starts earlier can lead or vote without the records.
+Left running, it may lead again after the 5 minutes, and then it goes on, since a
+range must not stay down for ever because of one replica that is gone or wrong. If
+the replica with the records asked for its vote meanwhile and still did not send
+them, the node stops once more when it meets that replica, and not a third time.
+Each node waits for itself: a third one that lacks the records too can lead after
+that, find the same, and wait another 5 minutes.
+
+If you give the records up, name the replica that is to lead with `vtopctl node
+promote-unproven`. It has to be a candidate (`role: candidate`). The nodes read that
+at their next look at metadata. They then vote for the one you named, until another
+replica leads. As long as it keeps the lease it wins with that, it does
+not stop when the replica with the records comes back. It remembers this in memory
+and for that lease only. After a restart, or if it loses the lease, it can stop like
+any other leader, as long as nothing new was written.
+
+**What it does not cover:**
+
+- Anything written before the replica with the records connects. The range then has
+  two versions at those offsets, and that replica cannot lead the others any more.
+  One new record on a `segment_format: v1` range is enough. On a v2 range it is
+  always so after an election, because the new leader writes a marker of its own
+  first. The leader goes on, and you decide which side stays ([the
+  runbook](runbooks.md#vtoprangeshortofreplicas), "When the leader is the one
+  missing records").
+- Records that the returning replica cannot prove. A follower keeps on disk up to
+  where it knows the records to be acknowledged, and can be behind with that until
+  the next write, or until it is stopped with SIGTERM. If it was killed before that,
+  its newest records count as not acknowledged, and the next write of the leader
+  removes them from it without a question. Copy its directory aside before you start
+  it.
+- A leader whose last record is one that retention has removed on the other replica,
+  or whose own retention has removed all it had. Nothing is left by which the two
+  could be compared. The leader goes on, because it cannot tell whether it has other
+  records.
+- A range of more than two replicas whose leader has an empty log. Empty replicas
+  elected it, and they do not count in the election of one that has records, so that
+  one could not lead. The leader goes on.
+- A range with one candidate, whose other replicas only follow (`role: follower`).
+  The replica with the records never asks for the lease, and the leader does not know
+  that. It stops, the range has no leader for 5 minutes, and then the same node leads
+  again without the records and goes on. To keep them, stop the node before the 5
+  minutes are over, and start the replica that holds them as a candidate.
+- A range with fixed roles (`role: leader`), or with a lease that an operator
+  granted without an end. No other replica can take over there, so the leader goes
+  on, and its log line says why.
+- A leader that was named with `vtopctl node promote-unproven`. The loss was
+  accepted there.
 
 ### How sure this is
 
@@ -66,6 +155,10 @@ broken epoch history, not a lost disk, and its range was a few thousand records
 of two epochs on one machine. Steps 1 to 4, and the Kubernetes steps, have not been run on a
 cluster.
 
+That a leader which lacks records stops and the replica with the records leads next
+is tested over simulated disks, and on real processes on one machine by [live-chaos
+scenario 41](../LIVE_CHAOS_VALIDATION.md).
+
 ## The same risk in other places
 
 - **A new member of a replica set.** A node added to a range's set
@@ -81,8 +174,11 @@ cluster.
   with the steps below (`--from` the new leader, its epoch, `--seal-tail`).
 - **A replica restored from a backup or a volume snapshot** and started under the
   same node identity. It forgets every record acknowledged since the copy was
-  taken, so it is a lost disk too. Do not start a restored directory: discard
-  it and rebuild the replica from the leader (steps below).
+  taken, so it is a lost disk too. From v0.13.4 it does not count if it
+  holds less than the boundary of the last election it answered, or than it answered
+  with there, if that was less. If it holds as much as that, nothing can tell. Do not
+  start a restored directory: discard it and rebuild the replica from the leader (steps
+  below).
 - **The oldest segment files of a replica were deleted**, all files of each.
   Retention leaves the same directory, so the node starts without a word. Its
   log still ends where it did, so elections are not affected, but if it becomes
@@ -90,7 +186,8 @@ cluster.
   from it lacks them too. Stop it, wait until another replica leads if this
   one did, and rebuild it from the leader (steps below).
 - **A replica rebuilt with `vtopctl node repair` and started** counts the moment
-  its process starts, at the offset the repair reached. Repair it from the leader
+  its process starts, at the offset the repair reached (from v0.13.4 not below its
+  [confirmed position](#a-replica-that-comes-back-with-older-records-from-v0134)). Repair it from the leader
   with `--seal-tail`, as below; without it the copy can stop well short.
 
 ## When a replica's disk is lost: steps
@@ -121,7 +218,7 @@ chart fixes `data_dir`, so steps 1, 5 and 6 cannot be done as written. Do steps
    before the leader is back.
 4. **If two of the three replicas lost their disks, or the old leader's disk is
    lost too, stop here.** The surviving replica may be missing acknowledged
-   records and nothing in v0.13.3 or an earlier release can tell. Keep every directory as it is and
+   records, and no release can tell in every case. Keep every directory as it is and
    follow [disaster recovery](disaster-recovery.md). `vtopctl node
    promote-unproven` is the last resort and loses whatever the replica it names
    does not hold ([the procedure](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)).
@@ -672,7 +769,9 @@ meta set-replica-set` asks for the same before it accepts the next change.
 
 - A replica that holds some records again: one that is being refilled, a
   repaired copy that stopped short of the leader's last record, or a restored
-  backup or snapshot. It counts with the records it has.
+  backup or snapshot. Before v0.13.4 it counts with the records it has. From
+  v0.13.4 some of these are covered: see
+  [the next section](#a-replica-that-comes-back-with-older-records-from-v0134).
 - A range that nothing says has records. The candidate knows of them from the
   boundary an earlier promotion recorded in metadata, or from a committed offset
   a leader sent it. A range that has had only its first leader, whose remaining
@@ -715,6 +814,126 @@ acknowledged record, but it leads only if these are up as well:
 If they are not, the range waits until they are back, and nothing is lost
 meanwhile.
 
+## A replica that comes back with older records, from v0.13.4
+
+Each time a leader is elected, metadata records how many records every replica that
+answered held, and the boundary: the offset up to which the range is settled. It does
+so from feature level 6 on, and not every such record can be used
+([the exceptions](#what-is-not-covered-by-it)). So
+the next candidate knows what such a replica held at least: as many records as it
+answered with, or the boundary, whichever is lower. This is its confirmed position.
+If it answered with less than it had confirmed before, and was counted because every
+replica answered, the earlier position stays, with the epoch it comes from.
+A replica that holds some records, but fewer than that, has lost some since,
+perhaps newer ones too. It does not count in an election until it holds as many
+again.
+
+It does count if every replica of the set answers, the histories of all of them can
+be compared with the candidate's, and none holds more records than the candidate.
+Then no disk has a record that the candidate lacks, and waiting would bring nothing
+back. What no replica holds any more is lost either way.
+
+**What you see.** A data node that asks for votes logs `a replica holds less than it
+confirmed when it answered an earlier promotion`, at most every 30 seconds, with the
+`replica`, what it `holds`, what it `confirmed` and `confirmed_at_epoch`. `counted`
+says whether it counted this time. If nobody can lead without it, the log says
+`refusing promotion: the replicas in behind hold less than they once confirmed`, and
+while the node waits, `the range has no leader and this replica is not campaigning
+for it` with the same `behind`.
+`vtop_broker_promotion_refusals_total{reason="lineage_unproven"}` keeps rising
+and `vtop_broker_campaign_withheld` is 1. A node that itself holds some
+records, but ends below the last published boundary, is refused with
+`reason="below_published"`: it cannot lead at all before another one has filled it. An
+empty one is refused with `lineage_unproven`.
+
+**What to do**, in this order:
+
+1. Bring back a replica that holds the records: the last leader, if its disk is the one
+   it had. It has to run as a candidate (`role: candidate`), because one with
+   `role: follower` never asks for the lease. The range has a leader again within a few
+   lease lifetimes.
+2. The leader then sends the replica that is behind what it lacks. If its committed
+   offset does not move, rebuild it from the leader (step 5 above). **Keep the leader
+   up until the replica's committed offset equals its own** (`vtopctl node status`).
+   The replica counts again from its confirmed position on, and it may have held more
+   than that.
+3. Only if no other replica can come back: `vtopctl node promote-unproven`
+   ([the procedure](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures))
+   makes one replica you name lead. Copy every replica's directory aside first. The one
+   you name has to run as a candidate and reach the others. It is refused if it ends below the last boundary
+   that `vtopctl meta transitions` lists. Every acknowledged record it does not hold is
+   lost. If no replica is left that reaches that boundary, follow [disaster
+   recovery](disaster-recovery.md). The command needs metadata feature level 8, and the
+   rule on this page works from level 6 on: raise the level before you need it.
+
+Find out why the replica has fewer records, also when the range has a leader. Its
+disk was replaced and it is still being filled, or the disk was restored from a
+backup or a snapshot, or a repair stopped short.
+
+### What is not covered by it
+
+An acknowledged record can still be lost in these cases:
+
+- **Records acknowledged since the last election the replica answered.** If the
+  replica still holds its confirmed position, nothing says that it ever held more, and
+  it counts. On a range that kept one leader for months, a copy from any time in these
+  months is such a case. This is the most likely one, and the reason not to start a
+  restored directory.
+- **Records the replica held above the boundary of that election.** This is the usual
+  failover with a replica that lagged. A and B hold 100 records, C holds 50, and A
+  goes down. B is elected with the vote of C, so the boundary is 50, and so is the
+  confirmed position of B, although it answered with 100. If B now goes back to a copy
+  with 80 records, it counts, also if the copy is from before that election, and the
+  records from 80 to 99 can be lost.
+- **A replica that is being filled again**, from its confirmed position on and until it
+  has caught up with the leader.
+- A range that has had only its first leader, which was elected when the range was
+  empty.
+- A replica that did not answer the last elections, because it was down. What it held
+  is not recorded.
+- After an epoch was granted to a node that may not hold every settled record: one
+  that did not answer the election the position comes from, or did not agree with the
+  leader there. Such a node can cut records from a healthy replica, so the recorded
+  numbers say nothing from then on, until the replica answers a next election. If it
+  answers that one with fewer records than it once held, only those count as confirmed.
+  For an epoch of its own a candidate knows where it can have cut: where the records
+  of an epoch begin in its own log. So if the candidate did not answer that election, a
+  copy that ends exactly there still counts, unless another replica that answered it
+  is up and holds what it confirmed.
+- After the replica set was recorded anew, after a promotion with
+  `promote-unproven`, and after one that was recorded below metadata feature level
+  6, until the replica answers a next election.
+- An election in which the candidate still runs v0.13.3 or older.
+- A metadata tier that was restored from an older copy. It may have forgotten the
+  last elections too.
+
+### What it costs
+
+With three replicas, one down and one behind, the third does not lead, even if it has
+every record, because it cannot know that. v0.13.3 and earlier releases elected it. The
+same holds for a set of four with one down and one behind. In a pair, one that is
+behind and the other one up make every replica of the set, so the other one leads.
+
+Even with every replica up the range can wait: if one of them has no usable epoch
+history, or the histories of two of them cannot be compared, or one holds more than the
+candidate and cannot lead itself. A repair needs a leader, so `promote-unproven` is the
+way out then.
+
+That is also so if a leader lost records while it was running, stopped for it, and the
+third replica is down. The replica that holds the records may then not count the one
+that lost them, and waits. If you know that it holds them all, as the follower that
+acknowledged every record with that leader does, `promote-unproven` naming it loses
+nothing.
+
+There are two known ways in which the rule can call a healthy replica behind. In the
+first, a metadata tier was put back from an older copy, so that it names another holder
+for an epoch than the one that led. In the second, another replica's disk went back to
+an older copy, in a set of five or more. Nothing is lost by it: the range leads again
+when every replica answers, and `promote-unproven` is there if one cannot.
+
+These rules were tested with the real election and replication code over simulated
+disks, and not by putting back a disk on real processes.
+
 ## What not to do
 
 - Do not start a replica on an empty directory, a new disk, or a restored copy.
@@ -732,4 +951,4 @@ meanwhile.
 A fix is planned so that a replica with new, empty or older storage is not
 counted in an election until it has caught up with everything it may have
 acknowledged. Until then, the steps above are the protection for the cases that
-are [still not covered](#a-replica-that-comes-back-empty-from-v0123).
+are [still](#what-is-still-not-covered) [not covered](#what-is-not-covered-by-it).
