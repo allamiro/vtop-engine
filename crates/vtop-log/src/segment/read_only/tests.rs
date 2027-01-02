@@ -767,6 +767,7 @@ fn a_storage_for_reading_refuses_every_change() {
     for mode in [
         OpenMode::ReadWrite,
         OpenMode::CreateNew,
+        OpenMode::CreateNewPrivate,
         OpenMode::CreateAppend,
     ] {
         assert!(env.storage.open(&active, mode).is_err(), "{mode:?}");

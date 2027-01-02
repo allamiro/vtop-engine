@@ -764,7 +764,9 @@ impl Storage for ReadOnly {
         match mode {
             OpenMode::Read => self.0.open(path, mode),
             OpenMode::ReadWrite => Ok(Box::new(Copied(Cursor::new(self.0.read(path)?)))),
-            OpenMode::CreateNew | OpenMode::CreateAppend => Err(read_only()),
+            OpenMode::CreateNew | OpenMode::CreateNewPrivate | OpenMode::CreateAppend => {
+                Err(read_only())
+            }
         }
     }
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {

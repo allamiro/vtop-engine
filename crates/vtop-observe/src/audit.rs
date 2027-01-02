@@ -82,6 +82,10 @@ pub enum Action {
     /// Any other audited cluster-scoped command; `params.command` names it.
     #[serde(rename = "cluster.propose")]
     ClusterPropose,
+    /// `vtopctl meta backup`: the node that leads writes its state into its
+    /// backup directory.
+    #[serde(rename = "cluster.backup")]
+    ClusterBackup,
     /// `vtopctl meta raise-term`: raises the saved term of a stopped metadata
     /// node.
     #[serde(rename = "meta.raise_term")]
@@ -115,7 +119,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, for label sets and tests.
-    pub const ALL: [Action; 16] = [
+    pub const ALL: [Action; 17] = [
         Action::LedgerReplay,
         Action::LedgerPrune,
         Action::LedgerMigrate,
@@ -125,6 +129,7 @@ impl Action {
         Action::ClusterEnableFeatures,
         Action::ClusterCreateTopic,
         Action::ClusterPropose,
+        Action::ClusterBackup,
         Action::MetaRaiseTerm,
         Action::NodeRepair,
         Action::NodeReconfigureRange,
@@ -145,6 +150,7 @@ impl Action {
             Action::ClusterEnableFeatures => "cluster.enable_features",
             Action::ClusterCreateTopic => "cluster.create_topic",
             Action::ClusterPropose => "cluster.propose",
+            Action::ClusterBackup => "cluster.backup",
             Action::MetaRaiseTerm => "meta.raise_term",
             Action::NodeRepair => "node.repair",
             Action::NodeReconfigureRange => "node.reconfigure_range",
@@ -239,6 +245,9 @@ impl Action {
                 "requested_from",
                 "vouched_by",
             ],
+            // Where the copy is and what it covers. `state_index` is the last
+            // entry in the copy, not an entry that this request committed.
+            Action::ClusterBackup => &["node_id", "file", "state_index", "state_term", "bytes"],
             // The state id names the comparison that the raise belongs to.
             Action::MetaRaiseTerm => &[
                 "data_dir",

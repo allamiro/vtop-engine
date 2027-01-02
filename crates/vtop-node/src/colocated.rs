@@ -97,14 +97,17 @@ impl ColocatedNodeConfig {
                     .to_owned(),
             );
         }
+        // Before either role binds: what the paths alone show.
+        self.meta.backup_dir()?;
         Ok(())
     }
 }
 
 pub async fn run(
-    config: ColocatedNodeConfig,
+    mut config: ColocatedNodeConfig,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
+    config.meta.data_role_dir = Some(config.data.data_dir.clone());
     config.validate()?;
     let ColocatedNodeConfig {
         meta,

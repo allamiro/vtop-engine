@@ -17,7 +17,7 @@ use crate::storage::membership_log_id::MembershipLogId;
 use crate::wire::{put_u16, put_u32, put_u64, put_u8, Reader};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
-use vtop_log::env::Env;
+use vtop_log::env::{Env, OpenMode};
 
 pub(crate) const SNAPSHOT_MAGIC: &[u8; 8] = b"VTOPMSN1";
 const SNAPSHOT_VERSION_V1: u16 = 1;
@@ -348,9 +348,34 @@ pub(crate) struct EncodedSnapshot {
 }
 
 impl EncodedSnapshot {
-    /// Check every record as a reader will, write the snapshot to a temporary
-    /// file, and check the file. Needs nothing of the store it is from.
+    pub(super) fn last_index(&self) -> u64 {
+        self.last_index
+    }
+
+    pub(super) fn snapshot_id(&self) -> &str {
+        &self.snapshot_id
+    }
+
+    /// [`Self::write_as`], for the directory of the store.
     pub(crate) fn write(self) -> MetaStoreResult<WrittenSnapshot> {
+        let temporary = self
+            .dir
+            .join(format!(".{BUILD_TEMP}.{}.tmp", self.snapshot_id));
+        let path = self
+            .dir
+            .join(snapshot_file_name(self.last_index, self.last_term));
+        self.write_as(temporary, path, OpenMode::CreateNew)
+    }
+
+    /// Check every record as a reader will, write the snapshot to `temporary`,
+    /// and check the file. Needs nothing of the store it is from. `path` is the
+    /// name it gets when it is published, and `create` makes the file.
+    pub(super) fn write_as(
+        self,
+        temporary: PathBuf,
+        path: PathBuf,
+        create: OpenMode,
+    ) -> MetaStoreResult<WrittenSnapshot> {
         crate::state::MetaStateMachine::check_snapshot(&self.payload).map_err(cannot_encode)?;
         let bytes = encode_snapshot_file(
             self.cluster_id,
@@ -362,10 +387,7 @@ impl EncodedSnapshot {
             self.membership_log_id,
         )?;
         drop(self.payload);
-        let temporary = self
-            .dir
-            .join(format!(".{BUILD_TEMP}.{}.tmp", self.snapshot_id));
-        write_new(&self.env, &temporary, &bytes)?;
+        write_new(&self.env, &temporary, &bytes, create)?;
         drop(bytes);
         let mut written = WrittenSnapshot {
             env: self.env,
@@ -376,9 +398,7 @@ impl EncodedSnapshot {
                 membership: self.membership,
                 membership_log_id: self.membership_log_id,
                 snapshot_id: self.snapshot_id,
-                path: self
-                    .dir
-                    .join(snapshot_file_name(self.last_index, self.last_term)),
+                path,
                 bytes: 0,
             },
             bytes: Vec::new(),
@@ -401,6 +421,24 @@ pub(crate) struct WrittenSnapshot {
     temporary: Option<PathBuf>,
     meta: SnapshotMeta,
     bytes: Vec<u8>,
+}
+
+impl WrittenSnapshot {
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Give the file its name, and make that last.
+    pub(super) fn publish(&mut self) -> MetaStoreResult<()> {
+        if let Some(temporary) = &self.temporary {
+            self.env
+                .storage
+                .rename(temporary, &self.meta.path)
+                .map_err(|source| io_error(&self.meta.path, source))?;
+        }
+        self.temporary = None;
+        sync_parent(self.env.storage.as_ref(), &self.meta.path)
+    }
 }
 
 impl Drop for WrittenSnapshot {
@@ -538,14 +576,7 @@ impl MetaSnapshots {
         mut written: WrittenSnapshot,
     ) -> MetaStoreResult<(SnapshotMeta, Vec<u8>)> {
         let meta = written.meta.clone();
-        if let Some(temporary) = &written.temporary {
-            self.env
-                .storage
-                .rename(temporary, &meta.path)
-                .map_err(|source| io_error(&meta.path, source))?;
-        }
-        written.temporary = None;
-        sync_parent(self.env.storage.as_ref(), &meta.path)?;
+        written.publish()?;
         self.list(meta.clone())?;
         Ok((meta, std::mem::take(&mut written.bytes)))
     }

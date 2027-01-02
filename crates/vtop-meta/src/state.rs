@@ -6647,6 +6647,35 @@ impl MetaStateMachine {
     }
 }
 
+/// What is in a snapshot payload, counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotSummary {
+    pub feature_level: u32,
+    /// All records, of every kind.
+    pub records: u64,
+    pub ranges: u64,
+}
+
+/// Check a payload as [`MetaStateMachine::decode_snapshot`] does, and count what
+/// it holds. The records go by one at a time, so a large state is not built a
+/// second time beside the one that runs.
+pub(crate) fn summarize_snapshot(bytes: &[u8]) -> Result<SnapshotSummary, CodecError> {
+    let mut summary = SnapshotSummary {
+        feature_level: crate::command::BASELINE_FEATURE_LEVEL,
+        records: 0,
+        ranges: 0,
+    };
+    read_snapshot(bytes, |_, value| {
+        summary.records += 1;
+        match value {
+            MetaValue::ClusterConfig(config) => summary.feature_level = config.feature_level,
+            MetaValue::Range(_) => summary.ranges += 1,
+            _ => {}
+        }
+    })?;
+    Ok(summary)
+}
+
 type DedupTail = (VecDeque<Uuid>, HashMap<Uuid, MetadataResponse>);
 
 /// Read a snapshot payload, handing each record to `on_record` in key order.

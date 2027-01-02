@@ -43,6 +43,7 @@ use vtop_meta::{
 };
 
 mod audit_records;
+mod backups;
 
 const CLUSTER: Uuid = Uuid::from_u128(0xC0);
 const TOPIC: Uuid = Uuid::from_u128(0x70);
