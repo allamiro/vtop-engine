@@ -84,6 +84,15 @@ impl LeaseMetadata for Listening {
     ) -> TransportResult<AdminReadPromotionAttestationResponse> {
         self.metadata.read_promotion_attestation(topic, range).await
     }
+    async fn read_range_replica_positions(
+        &self,
+        topic: Uuid,
+        range: Uuid,
+    ) -> TransportResult<Option<RangeReplicaPositionsRecord>> {
+        self.metadata
+            .read_range_replica_positions(topic, range)
+            .await
+    }
     async fn read_range_transitions(
         &self,
         topic: Uuid,

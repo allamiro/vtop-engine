@@ -399,11 +399,13 @@ every record below it was confirmed by a majority of the replicas. An election
 cannot learn this from the replicas themselves. A replica whose disk was put
 back to an older copy answers in good faith with less than it once confirmed.
 
-**No election reads them yet.** From v0.14.0 a leader with followers reports
-the positions with its lease renewals, from five minutes after the raise at the
-latest. A candidate does not ask for them and does not know why metadata refuses
-its promotion, and no command of `vtopctl` accepts lost records in the new form.
-So there is no reason to raise to 12 for it, and the raise cannot be taken back.
+From v0.14.0 a leader with followers reports the positions with its lease
+renewals, from five minutes after the raise at the latest, and every candidate
+compares its own log and the answers of the others with them before it leads
+([what that covers, and what not](../operate/lost-replica-disk.md#what-the-leaders-reported-from-v0140)).
+No command of `vtopctl` accepts lost records in the new form yet, so a range
+whose confirmed records are on no replica any more stays without a leader at
+level 12. The raise cannot be taken back.
 
 What a leader does at level 12:
 
@@ -444,8 +446,21 @@ says that the holder ends below the mark, or names a quorum without the
 holder's own answer. A live attestation of command 43 for that holder and that
 mark sets this aside. A promotion without a quorum, of a range with one
 replica, is not judged by the mark, because its report does not say where the
-holder's log ends. Such a holder is found at its first renewal with positions,
-which is refused.
+holder's log ends. Such a holder compares its log itself before it serves.
+
+What a candidate does at level 12, after it has fenced a majority:
+
+- It reads the positions once for each epoch, with a linearizable read after the
+  transition chain. Without an answer it does not lead in that round.
+- The mark is a lower bound of its own log, like the last published boundary.
+- It compares the epoch at the mark, and at every position whose reporter had
+  written the record itself (the epoch is the one it was reported under), with
+  its own history. Metadata compares offsets only.
+- A replica that holds less than its position is not counted.
+
+These are rules of the candidate. One of an older release knows none of them.
+Metadata refuses its promotion if it ends below the mark, and nothing finds
+another record there.
 
 What changes a recorded position:
 

@@ -53,20 +53,29 @@
 //! In each of these the range is where it was before this rule: an answer
 //! counts with what it holds.
 //!
+//! # What the leaders reported
+//!
+//! From v0.14.0, at feature level 12, a leader also tells metadata with its lease
+//! renewal what each replica confirmed ([`vtop_meta::positions`]). That is newer
+//! than the last promotion, and no replica that is intact holds less. So those
+//! positions are used as they are ([`behind_their_positions`]), beside the ones
+//! from the chain.
+//!
 //! # What this does not see
 //!
-//! Records above the position. Those are the ones acknowledged after the last
-//! promotion the replica answered, and the ones it held then above the boundary,
-//! as the more complete of two replicas does when it is elected with the vote of
-//! one that lagged. A copy of a disk that ends at or above the position looks like
-//! a replica that has always been slow, and so does a replica that is being filled
-//! again, as soon as it has reached the position.
+//! Records above the position. Where leaders report, those are the ones
+//! acknowledged since the last renewal. Where they do not, they are the ones
+//! acknowledged after the last promotion the replica answered, and the ones it
+//! held then above the boundary, as the more complete of two replicas does when
+//! it is elected with the vote of one that lagged. A copy of a disk that ends at or
+//! above the position looks like a replica that has always been slow, and so does a
+//! replica that is being filled again, as soon as it has reached the position.
 
 use crate::promotion::HeldBy;
 use uuid::Uuid;
 use vtop_broker::fencing_epochs::EpochStart;
 use vtop_meta::transport::{AdminRangeReplicaSetView, AdminTransitionView};
-use vtop_meta::{PromotionOutcome, QuorumAnswer, TransitionOutcome};
+use vtop_meta::{PromotionOutcome, QuorumAnswer, RangeReplicaPositionsRecord, TransitionOutcome};
 
 /// What an operator can do when a promotion is refused because a replica holds
 /// less than it once confirmed, safest first.
@@ -75,15 +84,17 @@ pub(crate) const BEHIND_REMEDY: &str =
      fills the replica that is behind, and that one counts again; if it does not, rebuild it from \
      the leader with `vtopctl node repair --seal-tail`. If no other replica can come back, the \
      last resort is `vtopctl node promote-unproven`, for a replica that holds the last boundary \
-     `vtopctl meta transitions` lists. It loses every record that replica does not hold \
-     (docs/operate/lost-replica-disk.md)";
+     `vtopctl meta transitions` lists and the mark `vtopctl meta replica-positions` shows. It \
+     loses every record that replica does not hold (docs/operate/lost-replica-disk.md)";
 
-/// The same for a node that ends below the boundary metadata published last, which
-/// it cannot lead below, also not when an operator names it.
+/// The same for a node that ends below the boundary metadata published last, or
+/// below the mark that the range's leaders reported. It cannot lead below either,
+/// also not when an operator attests its log.
 pub(crate) const BELOW_PUBLISHED_REMEDY: &str =
-    "This node ends below the last boundary metadata published, so it cannot lead, also not \
-     under `vtopctl node promote-unproven`. Bring back a replica that holds the records, the last \
-     leader if you can. Once one leads, it fills this node (docs/operate/lost-replica-disk.md)";
+    "This node ends below records that metadata knows to be acknowledged, so it cannot lead, also \
+     not under `vtopctl node promote-unproven`. Bring back a replica that holds the records, the \
+     last leader if you can. Once one leads, it fills this node \
+     (docs/operate/lost-replica-disk.md)";
 
 /// A replica that holds less than it is known to have held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +102,8 @@ pub(crate) struct Behind {
     pub(crate) node: Uuid,
     /// The records it holds now.
     pub(crate) holds: u64,
-    /// The records it held when it answered the promotion at `epoch`.
+    /// The records it held when it answered the promotion at `epoch`, or confirmed
+    /// to the leader of that epoch.
     pub(crate) confirmed: u64,
     pub(crate) epoch: u64,
 }
@@ -308,14 +320,64 @@ pub(crate) fn left_out(
         .iter()
         .find(|answer| answer.node == candidate)
         .map(|answer| answer.offset);
-    let holds_all_there_is = answers.len() == replicas
-        && answers
-            .iter()
-            .all(|answer| answer.is_provable && Some(answer.offset) <= own);
-    if holds_all_there_is {
+    if own.is_some_and(|own| is_all_there_is(replicas, own, answers)) {
         return Vec::new();
     }
     behind.iter().map(|replica| replica.node).collect()
+}
+
+/// Whether the candidate's log, which ends at `own`, is all that is left of a range
+/// of `replicas`: every one of them answered, each with a lineage the candidate can
+/// prove, and none with more.
+pub(crate) fn is_all_there_is(replicas: usize, own: u64, answers: &[HeldBy]) -> bool {
+    answers.len() == replicas
+        && answers
+            .iter()
+            .all(|answer| answer.is_provable && answer.offset <= own)
+}
+
+/// Who of `answers`, given to the fence of `candidate`, holds less than `recorded`
+/// says that a leader once heard from it (from v0.14.0).
+///
+/// There is no case here in which an intact replica can: a recorded position is at
+/// most the mark, and what a majority confirmed is never cut. Nor is the epoch of it
+/// compared. A replica that is asked about here agrees with the candidate as far as
+/// both reach, and the candidate has compared itself with every position
+/// ([`RangeReplicaPositionsRecord::standing_of`]). As in
+/// [`ConfirmedPositions::behind`], it is never the candidate, nor an empty replica,
+/// nor one whose lineage is unproven.
+pub(crate) fn behind_their_positions(
+    recorded: &RangeReplicaPositionsRecord,
+    candidate: Uuid,
+    answers: &[HeldBy],
+) -> Vec<Behind> {
+    let judged = answers
+        .iter()
+        .filter(|answer| answer.is_provable && answer.offset > 0 && answer.node != candidate);
+    judged
+        .filter_map(|answer| {
+            let position = recorded.position_of(answer.node)?;
+            (answer.offset < position.offset).then_some(Behind {
+                node: answer.node,
+                holds: answer.offset,
+                confirmed: position.offset,
+                epoch: position.confirmed_under,
+            })
+        })
+        .collect()
+}
+
+/// The replicas that are in either of the two, each with the larger of what it
+/// confirmed.
+pub(crate) fn merged(mut behind: Vec<Behind>, also: Vec<Behind>) -> Vec<Behind> {
+    for found in also {
+        match behind.iter_mut().find(|known| known.node == found.node) {
+            Some(known) if known.confirmed < found.confirmed => *known = found,
+            Some(_) => {}
+            None => behind.push(found),
+        }
+    }
+    behind
 }
 
 #[cfg(test)]

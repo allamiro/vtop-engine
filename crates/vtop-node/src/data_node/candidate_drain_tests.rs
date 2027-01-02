@@ -7,7 +7,8 @@ use super::*;
 use std::sync::Mutex;
 use stream_wait_tests::{creation, follower_of_the_live_peer, range, roll, EPOCH, LIVE_PEER, SELF};
 use vtop_meta::transport::{
-    AdminMembershipResponse, AdminProposeResponse, AdminReadRangeReplicaSetRequest,
+    AdminMembershipResponse, AdminProposeResponse, AdminReadRangeReplicaPositionsRequest,
+    AdminReadRangeReplicaPositionsResponse, AdminReadRangeReplicaSetRequest,
     AdminReadRangeReplicaSetResponse, AdminReadSegmentPlacementRequest,
     AdminReadSegmentPlacementResponse, TransportError, TransportResult, WireLogId,
 };
@@ -226,6 +227,17 @@ impl vtop_meta::AdminHandler for Metadata {
         Ok(AdminReadRangeTransitionsResponse {
             found: true,
             transitions: Vec::new(),
+            read_at_applied_index: 1,
+        })
+    }
+    async fn read_range_replica_positions(
+        &self,
+        _: AdminReadRangeReplicaPositionsRequest,
+    ) -> TransportResult<AdminReadRangeReplicaPositionsResponse> {
+        Ok(AdminReadRangeReplicaPositionsResponse {
+            range_found: true,
+            feature_level: 1,
+            positions: None,
             read_at_applied_index: 1,
         })
     }

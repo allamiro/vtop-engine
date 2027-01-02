@@ -11,9 +11,10 @@
 //!
 //! Only for a leader that serves, which is one whose promotion metadata has. A
 //! holder that only keeps its epoch while it waits for a quorum has shown nobody
-//! that its log is the range's. Only for a range with followers: the single replica
-//! of a range owes metadata a look at the mark before it serves
-//! ([`MetadataCommand::RenewRangeLeaseWithPositions`]), and does not take it yet.
+//! that its log is the range's. Only for a range with followers. The single replica
+//! of a range does look at a mark before it serves (`super::recorded`), and would be
+//! held to one of its own: a node that is put back from a backup on purpose could then
+//! not serve. Nobody else has what it lost, so it says nothing.
 
 use super::{
     duration_ms, moment, warn_due, LeaseAgent, LeaseRequest, LeaseState, Moment,

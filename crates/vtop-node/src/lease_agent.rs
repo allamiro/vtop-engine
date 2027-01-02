@@ -61,10 +61,13 @@ use vtop_meta::transport::{
     AdminRangeReplicaSetView, AdminReadPromotionAttestationResponse,
     AdminReadRangeReplicaSetResponse,
 };
-use vtop_meta::{AdminClient, MetadataCommand, MetadataResponse, TransportResult};
+use vtop_meta::{
+    AdminClient, MetadataCommand, MetadataResponse, RangeReplicaPositionsRecord, TransportResult,
+};
 
 mod led_grant;
 mod positions;
+mod recorded;
 mod used_epochs;
 pub use led_grant::{boot_id, LedGrant};
 use positions::{Renewal, Reports};
@@ -110,6 +113,14 @@ pub trait LeaseMetadata: Send + Sync {
         topic_uuid: Uuid,
         range_uuid: Uuid,
     ) -> TransportResult<AdminReadPromotionAttestationResponse>;
+    /// What the range's leaders reported that its replicas confirmed. `None` if
+    /// nothing was, as below feature level 12, and when no metadata node knows the
+    /// read: the level cannot have been raised then.
+    async fn read_range_replica_positions(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<Option<RangeReplicaPositionsRecord>>;
     async fn read_range_transitions(
         &self,
         topic_uuid: Uuid,
@@ -174,6 +185,18 @@ impl LeaseMetadata for AdminClient {
         range_uuid: Uuid,
     ) -> TransportResult<AdminReadPromotionAttestationResponse> {
         AdminClient::read_promotion_attestation(self, topic_uuid, range_uuid).await
+    }
+
+    async fn read_range_replica_positions(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<Option<RangeReplicaPositionsRecord>> {
+        match AdminClient::read_range_replica_positions(self, topic_uuid, range_uuid).await {
+            Ok(answer) => Ok(answer.positions),
+            Err(error) if vtop_meta::transport::predates_replica_positions_read(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     async fn read_range_transitions(
@@ -2338,6 +2361,16 @@ enum Attested {
     Elsewhere,
 }
 
+impl Attested {
+    /// The same, but for one that names this node and does not help it.
+    fn that(self, helps: impl FnOnce(&vtop_meta::PromotionAttestation) -> bool) -> Self {
+        match self {
+            Attested::Mine(live) if !helps(&live) => Attested::None,
+            read => read,
+        }
+    }
+}
+
 /// Where a verification reads the range's live promotion attestation from
 /// (#636). Read only when a quorum answered but could not prove its lineage:
 /// the one case the attestation can change.
@@ -2357,8 +2390,6 @@ struct AdminAttestationSource {
     range_uuid: Uuid,
     round: RoundClock,
     rpc_deadline: Duration,
-    /// The attestation that was told of last, so that it is told of once.
-    told: std::sync::Mutex<Option<Uuid>>,
 }
 
 #[async_trait::async_trait]
@@ -2372,33 +2403,7 @@ impl AttestationSource for AdminAttestationSource {
         )
         .await
         {
-            // One that accepts the loss of acknowledged records is a word this
-            // build does not use yet: it does not compare a log with the mark the
-            // operator gave up. Counting answers under it as under a plain one
-            // would pass over that. Metadata honours it by itself when this
-            // node's promotion is recorded.
-            Ok(Ok(response)) => match response.attestation {
-                Some(attestation) if attestation.accepted_mark.is_some() => {
-                    let told = self
-                        .told
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .replace(attestation.attestation_id);
-                    if told != Some(attestation.attestation_id) {
-                        tracing::warn!(
-                            range = %self.range_uuid,
-                            attestation = %attestation.attestation_id,
-                            attested_replica = %attestation.replica_node_uuid,
-                            accepted_mark = ?attestation.accepted_mark,
-                            "an operator accepted that acknowledged records of this range are \
-                             lost. This release counts no answer of unproven lineage for it. \
-                             Metadata takes the word when the named replica is promoted"
-                        );
-                    }
-                    Ok(None)
-                }
-                attestation => Ok(attestation),
-            },
+            Ok(Ok(response)) => Ok(response.attestation),
             Ok(Err(error)) => Err(format!("read promotion attestation: {error}")),
             Err(_) => Err(format!(
                 "read promotion attestation: no answer within {budget:?}"
@@ -2444,7 +2449,8 @@ struct Promoter {
     stand_aside: bool,
     /// The highest boundary any earlier promotion of this range published,
     /// read from metadata's transition chain before each verification
-    /// (#449): the boundary established here must not fall below it.
+    /// (#449), or the mark that the range's leaders reported since, if that is
+    /// higher: the boundary established here must not fall below it.
     published_floor: Option<u64>,
     /// Where `published_floor` is read from, AFTER the probe has fenced a
     /// majority (review of #566). A floor read BEFORE the fence could miss a
@@ -2482,6 +2488,9 @@ struct Promoter {
     behind: Vec<Behind>,
     /// Whether their answers were left out of the count for it.
     behind_left_out: bool,
+    /// What the range's leaders reported that the replicas confirmed, read with the
+    /// floor, and how this node compares: see [`recorded`].
+    recorded: recorded::Recorded,
     /// Where the range's live promotion attestation is read (#636); `None`
     /// reads as no attestation, so no Unknown answer is ever counted.
     attestations: Option<Arc<dyn AttestationSource>>,
@@ -2578,7 +2587,7 @@ impl Promoter {
     /// [`CampaignBackoff`]'s to say.
     async fn prospect(&mut self, lapsed_epoch: Option<u64>) -> Prospect {
         let Some(probe) = self.probe.clone() else {
-            return Prospect::Unknown;
+            return self.prospect_alone().await;
         };
         if self.own_history_unproven {
             // Either way it is judged afresh by the campaign this allows. In
@@ -2605,12 +2614,20 @@ impl Promoter {
         }
         let answers = self.ask_replicas(&probe, refused).await;
         let answers = self.weigh(&probe, &answers, self.empty_replicas_foreseen());
-        match crate::promotion::establish(
+        let verdict = crate::promotion::establish(
             &answers,
             probe.replication_factor(),
             self.node_uuid,
             self.published_floor,
-        ) {
+        );
+        if let Some(objection) = self.objection_to(&verdict) {
+            let lacks_records = matches!(objection, recorded::Objection::Lacks(_));
+            return match self.is_helped(lacks_records).await {
+                true => Prospect::Promising,
+                false => Prospect::Refusal(objection.reason()),
+            };
+        }
+        match verdict {
             crate::promotion::Promotion::Established { .. } => Prospect::Promising,
             crate::promotion::Promotion::QuorumUnavailable { .. } => {
                 Prospect::Refusal(vtop_meta::PromotionRefusal::QuorumUnavailable)
@@ -2620,14 +2637,22 @@ impl Promoter {
                 // once a majority answers: only that verification looks for
                 // an attested promotion to finish, and then sets the flag
                 // above.
-                if !probe.candidate_history_is_provable() || self.attestation_here().await.is_some()
-                {
+                let is_below = self.ends_below_published(&answers).is_some();
+                if !probe.candidate_history_is_provable() || self.is_helped(is_below).await {
                     return Prospect::Promising;
                 }
-                if self.ends_below_published(&answers).is_some() {
+                if is_below {
                     return Prospect::Refusal(vtop_meta::PromotionRefusal::BelowPublished);
                 }
                 Prospect::Refusal(vtop_meta::PromotionRefusal::LineageUnproven)
+            }
+            // A log that is too short grows under another leader only, and then
+            // the lapsed epoch is that one's.
+            crate::promotion::Promotion::BelowPublished { .. } => {
+                match self.is_helped(true).await {
+                    true => Prospect::Promising,
+                    false => Prospect::Refusal(vtop_meta::PromotionRefusal::BelowPublished),
+                }
             }
             // Among them the verdicts that name a better holder: the
             // campaign, and what follows a refusal of it, are as they were.
@@ -2675,6 +2700,11 @@ impl Promoter {
                 })
             })
             .collect();
+        let replication_factor = self
+            .probe
+            .as_ref()
+            .map_or(1, |probe| probe.replication_factor());
+        let own_log_may_lead = self.own_log_may_lead(&answers, replication_factor);
         // As the last fence found them, as long as they hold no more. Nothing is
         // derived here: only a fence says what a replica holds.
         let still_behind: Vec<Behind> = self
@@ -2686,10 +2716,6 @@ impl Promoter {
             })
             .copied()
             .collect();
-        let replication_factor = self
-            .probe
-            .as_ref()
-            .map_or(1, |probe| probe.replication_factor());
         let behind_left_out =
             crate::confirmed::left_out(&still_behind, replication_factor, self.node_uuid, &answers);
         for answer in &mut answers {
@@ -2697,6 +2723,9 @@ impl Promoter {
         }
         let mut left_out = rule.left_out(self.node_uuid, &answers);
         left_out.extend(behind_left_out);
+        if !own_log_may_lead {
+            left_out.push(self.node_uuid);
+        }
         if !own_may_count {
             left_out.extend(
                 answers
@@ -2881,6 +2910,18 @@ impl Promoter {
         (1..published).contains(&own).then_some((own, published))
     }
 
+    /// What was recorded that speaks against this node, where `verdict` is one that
+    /// the replicas' answers alone would let it lead on, now or under an operator's
+    /// attestation.
+    fn objection_to(&self, verdict: &crate::promotion::Promotion) -> Option<recorded::Objection> {
+        let by_the_answers = matches!(
+            verdict,
+            crate::promotion::Promotion::Established { .. }
+                | crate::promotion::Promotion::LineageUnproven { .. }
+        );
+        self.recorded.objection().filter(|_| by_the_answers)
+    }
+
     /// Leave out the replicas that hold less than they once confirmed (#727),
     /// and say so: whatever this election comes to, a disk was lost, or put
     /// back from an older copy.
@@ -2891,20 +2932,19 @@ impl Promoter {
     ) {
         self.behind = Vec::new();
         self.behind_left_out = false;
-        let Some((confirmed, epoch)) = self
+        let held = crate::promotion::held_by(answers);
+        let confirmed = self
             .confirmed
             .as_ref()
-            .and_then(|confirmed| Some((confirmed, confirmed.as_of()?)))
-        else {
-            return;
-        };
-        let own_history = probe
-            .histories(epoch)
-            .into_iter()
-            .find(|history| history.node_id == self.node_uuid)
-            .map(|history| history.epoch_starts)
-            .unwrap_or_default();
-        self.behind = confirmed.behind(&own_history, &crate::promotion::held_by(answers));
+            .and_then(|confirmed| Some((confirmed, confirmed.as_of()?)));
+        if let Some((confirmed, epoch)) = confirmed {
+            let (own_history, _) = self.own_history(probe.as_ref(), epoch);
+            self.behind = confirmed.behind(&own_history, &held);
+        }
+        if let Some(recorded) = &self.recorded.positions {
+            let also = crate::confirmed::behind_their_positions(recorded, self.node_uuid, &held);
+            self.behind = crate::confirmed::merged(std::mem::take(&mut self.behind), also);
+        }
         let left_out = crate::promotion::set_aside_behind(
             answers,
             probe.replication_factor(),
@@ -2925,11 +2965,11 @@ impl Promoter {
                     confirmed_at_epoch = replica.epoch,
                     counted = !self.behind_left_out,
                     "a replica holds less than it confirmed when it answered an earlier \
-                     promotion: its disk was replaced and it is still being filled, or the disk \
-                     was put back from an older copy, or a repair of it stopped short. It may have \
-                     lost newer records too, so it counts in no election before it holds as much \
-                     again, unless every replica answers and none has more than the candidate \
-                     (#727). {BEHIND_REMEDY}"
+                     promotion, or to an earlier leader: its disk was replaced and it is still \
+                     being filled, or the disk was put back from an older copy, or a repair of it \
+                     stopped short. It may have lost newer records too, so it counts in no \
+                     election before it holds as much again, unless every replica answers and \
+                     none has more than the candidate (#727). {BEHIND_REMEDY}"
                 );
             }
         }
@@ -2945,6 +2985,7 @@ impl Promoter {
     ) -> Vec<crate::promotion::ReplicaProbe> {
         self.records_known = self.has_records();
         let mut answers = answers.to_vec();
+        self.compare_with_the_record(probe.as_ref(), &crate::promotion::held_by(&answers));
         self.judge_who_is_behind(probe, &mut answers);
         self.without_records =
             crate::promotion::set_aside_empty(&mut answers, self.node_uuid, &rule);
@@ -2999,6 +3040,22 @@ impl Promoter {
                     "an operator's attestation names this node. It came after this epoch was \
                      requested, and nobody has checked that the epoch is a new one, so this node \
                      uses it with the next"
+                );
+                Attested::None
+            }
+            Ok(Some(attestation))
+                if attestation.replica_node_uuid == self.node_uuid
+                    && !self.covers_the_mark(&attestation) =>
+            {
+                tracing::warn!(
+                    range = %self.range_uuid,
+                    fencing_epoch,
+                    attestation = %attestation.attestation_id,
+                    accepted_mark = attestation.accepted_mark.map(|mark| mark.offset),
+                    acknowledged_through = self.recorded.mark(),
+                    "an operator accepted for this node that records up to accepted_mark are \
+                     lost, and a majority has confirmed more since. Record a new one if those are \
+                     lost as well"
                 );
                 Attested::None
             }
@@ -3130,6 +3187,7 @@ impl Promoter {
         self.behind_left_out = false;
         if self.floor.is_some() {
             self.confirmed = None;
+            self.recorded = Default::default();
         }
         // A report sent for THIS epoch whose answer never came may have been
         // recorded. Probing afresh and reporting again would be refused once
@@ -3252,9 +3310,13 @@ impl Promoter {
                         // The same read says whether the range is known to have
                         // records, so the answers are weighed again (#727).
                         Ok(floor) => {
-                            self.published_floor = floor;
                             self.set_history = source.set_history(fencing_epoch);
                             self.confirmed = source.confirmed(fencing_epoch);
+                            let positions = source.positions(fencing_epoch);
+                            self.recorded = recorded::Recorded::read_for(fencing_epoch, positions);
+                            // What a majority confirmed binds like a boundary that
+                            // was published, and it is newer.
+                            self.published_floor = floor.max(self.recorded.mark());
                             probes = self.weigh(&probe, &answers, self.empty_replicas());
                         }
                         Err(error) => {
@@ -3262,9 +3324,9 @@ impl Promoter {
                                 range = %self.range_uuid,
                                 fencing_epoch,
                                 %error,
-                                "refusing promotion this round: the published watermark could \
-                                 not be read from metadata, so the boundary cannot be held to \
-                                 it (#449)"
+                                "refusing promotion this round: the published watermark, or what \
+                                 the replicas confirmed, could not be read from metadata, so the \
+                                 boundary cannot be held to it (#449)"
                             );
                             self.cut_short = Some(fencing_epoch);
                             self.quorum_miss = true;
@@ -3286,17 +3348,37 @@ impl Promoter {
                 // outcome is reported, and uses it up in the same apply, so
                 // a stale read here cannot make it count twice: that report
                 // is refused, and an unreported boundary is never exposed.
+                //
+                // It is read for a log that lacks acknowledged records, or may, as
+                // well. A plain one makes up for what cannot be shown, and for a
+                // replica that does not answer. It does not make up for a record
+                // that is missing: only one that accepts the loss does, and under
+                // that one nothing that was published or confirmed before binds.
                 let mut attestation = None;
                 let mut attested_elsewhere = false;
-                if matches!(verdict, crate::promotion::Promotion::LineageUnproven { .. }) {
+                let mut objection = self.objection_to(&verdict);
+                let lacks_records =
+                    matches!(verdict, crate::promotion::Promotion::BelowPublished { .. })
+                        || matches!(objection, Some(recorded::Objection::Lacks(_)));
+                if lacks_records
+                    || objection.is_some()
+                    || matches!(verdict, crate::promotion::Promotion::LineageUnproven { .. })
+                {
                     let read = self.read_attestation(fencing_epoch).await;
                     attested_elsewhere = matches!(read, Attested::Elsewhere);
-                    if let Attested::Mine(live) = read {
+                    let helps = |live: &vtop_meta::PromotionAttestation| {
+                        !lacks_records || live.accepted_mark.is_some()
+                    };
+                    if let Attested::Mine(live) = read.that(helps) {
+                        objection = None;
                         verdict = crate::promotion::establish_under_attestation(
                             &probes,
                             probe.replication_factor(),
                             self.node_uuid,
-                            self.published_floor,
+                            match live.accepted_mark {
+                                Some(_) => None,
+                                None => self.published_floor,
+                            },
                         );
                         if !matches!(verdict, crate::promotion::Promotion::Established { .. }) {
                             tracing::warn!(
@@ -3370,6 +3452,10 @@ impl Promoter {
                             answer.node_id == self.node_uuid
                                 && answer.local_committed_offset == Some(0)
                         }));
+                if let Some(objection) = objection {
+                    self.refuse_by_the_record(fencing_epoch, objection).await;
+                    return false;
+                }
                 match verdict {
                     crate::promotion::Promotion::Established {
                         committed_offset,
@@ -3381,6 +3467,7 @@ impl Promoter {
                                 range = %self.range_uuid,
                                 fencing_epoch,
                                 committed_offset,
+                                accepted_mark = attestation.accepted_mark.map(|mark| mark.offset),
                                 attestation = %attestation.attestation_id,
                                 operator = %attestation.operator,
                                 attested_at_ms = attestation.attested_at_ms,
@@ -3706,9 +3793,12 @@ impl Promoter {
                             "refusing promotion: the boundary this quorum proves sits below a \
                              watermark an earlier promotion published (#449); a published \
                              watermark must never regress, so the lease lapses for the replica \
-                             that holds the published prefix"
+                             that holds the published prefix. {BELOW_PUBLISHED_REMEDY}"
                         );
                         self.stand_aside = true;
+                        // So that it is foreseen: nothing that the replicas answer
+                        // lets this node lead until another one has led.
+                        self.refused_epoch = Some(fencing_epoch);
                         self.evidence = Some(vtop_meta::PromotionOutcome::Refused {
                             reason: vtop_meta::PromotionRefusal::BelowPublished,
                         });
@@ -3720,6 +3810,9 @@ impl Promoter {
             }
         };
         if self.probe.is_none() {
+            if !self.alone_holds_what_is_recorded(fencing_epoch).await {
+                return false;
+            }
             // A standalone promotion has no quorum and no proven boundary:
             // the node's own log is the boundary. Recorded as served with
             // nothing to recompute, rather than left Pending as if nobody
@@ -3982,6 +4075,9 @@ struct FloorScan {
     grants: GrantHistory,
     /// What each replica held when it answered one of them (#727).
     confirmed: ConfirmedPositions,
+    /// What the range's leaders reported, read once the chain was. `None` until
+    /// then.
+    positions: Option<Option<RangeReplicaPositionsRecord>>,
     complete: bool,
     /// The round its last page was read in; a completed scan is reused in
     /// that round and the next, no later.
@@ -4021,6 +4117,19 @@ trait FloorSource: Send + Sync {
     /// no such read completed, or this source does not say.
     fn set_history(&self, _fencing_epoch: u64) -> Option<SetHistory> {
         None
+    }
+
+    /// What the range's leaders reported that its replicas confirmed, as the last
+    /// successful `read` for `fencing_epoch` read it; `None` when nothing was, or no
+    /// such read completed.
+    fn positions(&self, _fencing_epoch: u64) -> Option<RangeReplicaPositionsRecord> {
+        None
+    }
+
+    /// The same, read now: for a range of one, which has no replicas to fence and
+    /// so no chain to read.
+    async fn read_positions(&self) -> Result<Option<RangeReplicaPositionsRecord>, String> {
+        Ok(None)
     }
 
     /// The newest Established promotion in the chain the last successful
@@ -4094,6 +4203,7 @@ impl FloorSource for AdminFloorSource {
                 set: set.map(SetHistory::new),
                 grants: GrantHistory::new(answered),
                 confirmed: ConfirmedPositions::new(self.node_uuid, set),
+                positions: None,
                 complete: false,
                 completed_in_round: None,
             },
@@ -4156,14 +4266,21 @@ impl FloorSource for AdminFloorSource {
                 scan.confirmed.note(view);
                 if let vtop_meta::TransitionOutcome::Reported {
                     outcome:
-                        vtop_meta::PromotionOutcome::Established {
-                            boundary_offset: Some(boundary),
-                            ..
+                        established @ vtop_meta::PromotionOutcome::Established {
+                            boundary_offset, ..
                         },
                     ..
                 } = &view.outcome
                 {
-                    scan.floor = Some(scan.floor.map_or(*boundary, |seen| seen.max(*boundary)));
+                    // The range began again there, and an operator accepted that
+                    // what was published before is gone.
+                    let is_a_new_start = established
+                        .attestation()
+                        .is_some_and(|used| used.accepted_mark.is_some());
+                    scan.floor = match is_a_new_start {
+                        true => *boundary_offset,
+                        false => scan.floor.max(*boundary_offset),
+                    };
                 }
                 if let vtop_meta::TransitionOutcome::Reported {
                     outcome:
@@ -4197,9 +4314,43 @@ impl FloorSource for AdminFloorSource {
                 }
             }
         }
+        // After the chain, and so after the fence as well: a leader of an older epoch
+        // can report nothing more, and none of this one has.
+        if scan.positions.is_none() {
+            match self.read_positions().await {
+                Ok(positions) => scan.positions = Some(positions),
+                Err(error) => {
+                    keep(scan);
+                    return Err(error);
+                }
+            }
+        }
         let floor = scan.floor;
         keep(scan);
         Ok(floor)
+    }
+
+    fn positions(&self, fencing_epoch: u64) -> Option<RangeReplicaPositionsRecord> {
+        self.scan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|scan| scan.complete && scan.for_epoch == fencing_epoch)
+            .and_then(|scan| scan.positions.clone().flatten())
+    }
+
+    async fn read_positions(&self) -> Result<Option<RangeReplicaPositionsRecord>, String> {
+        let budget = self.round.budget(self.rpc_deadline);
+        let read = self
+            .admin
+            .read_range_replica_positions(self.topic_uuid, self.range_uuid);
+        match tokio::time::timeout(budget, read).await {
+            Ok(Ok(positions)) => Ok(positions),
+            Ok(Err(error)) => Err(format!("read what the replicas confirmed: {error}")),
+            Err(_) => Err(format!(
+                "read what the replicas confirmed: no answer within {budget:?}"
+            )),
+        }
     }
 
     fn grants(&self, fencing_epoch: u64) -> Option<GrantHistory> {
@@ -4909,13 +5060,13 @@ impl LeaseAgent {
                 confirmed: None,
                 behind: Vec::new(),
                 behind_left_out: false,
+                recorded: Default::default(),
                 attestations: Some(Arc::new(AdminAttestationSource {
                     admin: Arc::clone(&admin),
                     topic_uuid,
                     range_uuid,
                     round: round_clock.clone(),
                     rpc_deadline: config.renew_interval,
-                    told: std::sync::Mutex::new(None),
                 })),
                 refusals: Arc::new(PromotionRefusals::default()),
                 own_history_unproven: false,
@@ -5946,6 +6097,10 @@ impl LeaseAgent {
                     self.promoter.cut_short = None;
                     self.promoter.behind = Vec::new();
                     self.promoter.behind_left_out = false;
+                    self.promoter.recorded = Default::default();
+                    // It may have begun the range again below, under a loss that an
+                    // operator accepted.
+                    self.promoter.published_floor = None;
                 }
             }
             _ => self.rival_term = Some((fencing_epoch, now)),
@@ -6081,6 +6236,20 @@ impl LeaseAgent {
                  cost an epoch each time (#727). It campaigns in next_campaign_in_seconds at the \
                  latest. Check the replicas for one that keeps restarting"
             );
+        } else if let Some(objection) = self.promoter.recorded.objection() {
+            tracing::warn!(
+                range = %self.range_uuid,
+                node = %self.node_uuid,
+                recorded_epoch,
+                reason = objection.reason().as_str(),
+                not_in_agreement = ?self.promoter.not_in_agreement(),
+                consecutive_refusals = self.campaign_backoff.refused,
+                next_campaign_in_seconds,
+                "the range has no leader and this replica is not campaigning for it: {objection}. \
+                 It looks again on every poll, campaigns as soon as that changes, and in \
+                 next_campaign_in_seconds even if it does not. {}",
+                objection.remedy()
+            );
         } else if self.promoter.behind_left_out {
             let remedy = if is_below_published {
                 BELOW_PUBLISHED_REMEDY
@@ -6121,6 +6290,20 @@ impl LeaseAgent {
                  without them too few replicas answer or vote for this one (#727). This \
                  replica looks again on every poll, campaigns as soon as that changes, and in \
                  next_campaign_in_seconds even if it does not. {remedy}"
+            );
+        } else if is_below_published {
+            tracing::warn!(
+                range = %self.range_uuid,
+                node = %self.node_uuid,
+                recorded_epoch,
+                reason = vtop_meta::PromotionRefusal::BelowPublished.as_str(),
+                acknowledged_through = self.promoter.published_floor,
+                consecutive_refusals = self.campaign_backoff.refused,
+                next_campaign_in_seconds,
+                "the range has no leader and this replica is not campaigning for it: its log ends \
+                 below acknowledged_through, so it lacks acknowledged records (#727). It looks \
+                 again on every poll, campaigns as soon as that changes, and in \
+                 next_campaign_in_seconds even if it does not. {BELOW_PUBLISHED_REMEDY}"
             );
         } else {
             tracing::warn!(
@@ -7660,6 +7843,7 @@ mod tests {
             confirmed: None,
             behind: Vec::new(),
             behind_left_out: false,
+            recorded: Default::default(),
             attestations: None,
             refusals: Arc::new(PromotionRefusals::default()),
             own_history_unproven: false,
@@ -7734,6 +7918,21 @@ mod tests {
             vtop_meta::transport::AdminReadSegmentPlacementResponse,
         > {
             Err(unused())
+        }
+        async fn read_range_replica_positions(
+            &self,
+            _request: vtop_meta::transport::AdminReadRangeReplicaPositionsRequest,
+        ) -> vtop_meta::transport::TransportResult<
+            vtop_meta::transport::AdminReadRangeReplicaPositionsResponse,
+        > {
+            Ok(
+                vtop_meta::transport::AdminReadRangeReplicaPositionsResponse {
+                    range_found: true,
+                    feature_level: 1,
+                    positions: None,
+                    read_at_applied_index: 1,
+                },
+            )
         }
         async fn read_range_transitions(
             &self,
@@ -8443,6 +8642,13 @@ mod tests {
             _: Uuid,
             _: Uuid,
         ) -> TransportResult<AdminReadPromotionAttestationResponse> {
+            Err(unused())
+        }
+        async fn read_range_replica_positions(
+            &self,
+            _: Uuid,
+            _: Uuid,
+        ) -> TransportResult<Option<RangeReplicaPositionsRecord>> {
             Err(unused())
         }
         async fn read_range_transitions(
@@ -9373,6 +9579,10 @@ mod tests {
         applied: std::sync::atomic::AtomicU64,
         proposals: std::sync::atomic::AtomicUsize,
         pages: std::sync::atomic::AtomicUsize,
+        /// How often it was asked what the replicas confirmed, and whether it
+        /// does not answer that.
+        positions_read: std::sync::atomic::AtomicUsize,
+        tells_no_positions: std::sync::atomic::AtomicBool,
     }
 
     impl MetadataOf {
@@ -9388,6 +9598,8 @@ mod tests {
                 applied: std::sync::atomic::AtomicU64::new(0),
                 proposals: std::sync::atomic::AtomicUsize::new(0),
                 pages: std::sync::atomic::AtomicUsize::new(0),
+                positions_read: std::sync::atomic::AtomicUsize::new(0),
+                tells_no_positions: std::sync::atomic::AtomicBool::new(false),
             };
             for (index, node_uuid) in nodes.iter().copied().enumerate() {
                 metadata.accept(|env| MetadataCommand::RegisterNode {
@@ -9432,6 +9644,92 @@ mod tests {
                 range_uuid: Self::RANGE,
                 holder_node_uuid,
                 expected_range_generation: epoch - 1,
+            });
+        }
+
+        /// Epoch `epoch` with a deadline, so that its holder can renew it. Whoever
+        /// led before gives the lease up.
+        fn lease(&self, epoch: u64, holder_node_uuid: Uuid) {
+            let range = || {
+                let key = vtop_meta::MetaKey::Range {
+                    topic_uuid: Self::TOPIC,
+                    range_uuid: Self::RANGE,
+                };
+                match self.state.lock().unwrap().record(&key) {
+                    Some(vtop_meta::MetaValue::Range(range)) => range.clone(),
+                    other => panic!("the range is in metadata: {other:?}"),
+                }
+            };
+            if range().lease.is_some() {
+                self.accept(|env| MetadataCommand::ReleaseRangeLease {
+                    env,
+                    topic_uuid: Self::TOPIC,
+                    range_uuid: Self::RANGE,
+                    expected_fencing_epoch: epoch - 1,
+                });
+            }
+            self.accept(|env| MetadataCommand::AcquireRangeLease {
+                env,
+                topic_uuid: Self::TOPIC,
+                range_uuid: Self::RANGE,
+                holder_node_uuid,
+                expected_range_generation: range().generation,
+                lease_duration_ms: 60_000,
+            });
+            assert_eq!(range().fencing_epoch, epoch);
+        }
+
+        /// `vtopctl node promote-unproven` for `replica_node_uuid`. With `lost`, the
+        /// operator accepts that the records up to there are gone.
+        fn attest(&self, replica_node_uuid: Uuid, lost: Option<vtop_meta::ConfirmedOffset>) {
+            self.accept(|env| {
+                let (topic_uuid, range_uuid) = (Self::TOPIC, Self::RANGE);
+                let operator = "oncall".to_owned();
+                match lost {
+                    Some(accepted_mark) => MetadataCommand::AcceptLostRecords {
+                        env,
+                        topic_uuid,
+                        range_uuid,
+                        replica_node_uuid,
+                        operator,
+                        accepted_mark,
+                    },
+                    None => MetadataCommand::AttestUnprovenPromotion {
+                        env,
+                        topic_uuid,
+                        range_uuid,
+                        replica_node_uuid,
+                        operator,
+                    },
+                }
+            });
+        }
+
+        /// The renewal of a holder whose log ends at `mark`, with what it reports.
+        fn confirm(
+            &self,
+            fencing_epoch: u64,
+            holder_node_uuid: Uuid,
+            mark: vtop_meta::ConfirmedOffset,
+            followers: &[(Uuid, vtop_meta::ConfirmedOffset)],
+        ) {
+            let followers =
+                followers
+                    .iter()
+                    .map(|(node_uuid, confirmed)| vtop_meta::FollowerPosition {
+                        node_uuid: *node_uuid,
+                        confirmed: *confirmed,
+                    });
+            self.accept(|env| MetadataCommand::RenewRangeLeaseWithPositions {
+                env,
+                topic_uuid: Self::TOPIC,
+                range_uuid: Self::RANGE,
+                holder_node_uuid,
+                expected_fencing_epoch: fencing_epoch,
+                lease_duration_ms: 60_000,
+                holder_log_end: mark.offset,
+                mark,
+                followers: followers.collect(),
             });
         }
 
@@ -9537,6 +9835,24 @@ mod tests {
                 read_at_applied_index: 1,
             })
         }
+        async fn read_range_replica_positions(
+            &self,
+            topic_uuid: Uuid,
+            range_uuid: Uuid,
+        ) -> TransportResult<Option<RangeReplicaPositionsRecord>> {
+            self.positions_read
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self
+                .tells_no_positions
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(unused());
+            }
+            let state = self.state.lock().unwrap();
+            Ok(state
+                .range_replica_positions(topic_uuid, range_uuid)
+                .cloned())
+        }
         async fn read_range_transitions(
             &self,
             topic_uuid: Uuid,
@@ -9559,53 +9875,6 @@ mod tests {
                 read_at_applied_index: 1,
             })
         }
-    }
-
-    /// An operator's word that acknowledged records are lost is more than one
-    /// about lineage, and this build does not compare a log with what was given
-    /// up. So it counts no answer under it. A plain one it uses, as before.
-    #[tokio::test]
-    async fn an_accepted_loss_is_no_attestation_to_this_build() {
-        let level = vtop_meta::REPLICA_POSITIONS_FEATURE_LEVEL;
-        let admin = Arc::new(MetadataOf::new(level, &[MetadataOf::NODE]));
-        admin.grant(1, MetadataOf::NODE);
-        let source = AdminAttestationSource {
-            admin: Arc::clone(&admin) as Arc<dyn LeaseMetadata>,
-            topic_uuid: MetadataOf::TOPIC,
-            range_uuid: MetadataOf::RANGE,
-            round: RoundClock::default(),
-            rpc_deadline: Duration::from_secs(5),
-            told: std::sync::Mutex::new(None),
-        };
-        admin.accept(|env| MetadataCommand::AcceptLostRecords {
-            env,
-            topic_uuid: MetadataOf::TOPIC,
-            range_uuid: MetadataOf::RANGE,
-            replica_node_uuid: MetadataOf::NODE,
-            operator: "oncall".to_owned(),
-            accepted_mark: vtop_meta::ConfirmedOffset::default(),
-        });
-        assert_eq!(source.read().await, Ok(None));
-        assert_eq!(source.read().await, Ok(None));
-        let live = admin
-            .state
-            .lock()
-            .unwrap()
-            .promotion_attestation(MetadataOf::TOPIC, MetadataOf::RANGE)
-            .map(|live| live.attestation_id);
-        assert!(live.is_some());
-        assert_eq!(*source.told.lock().unwrap(), live, "the operator is told");
-
-        admin.accept(|env| MetadataCommand::AttestUnprovenPromotion {
-            env,
-            topic_uuid: MetadataOf::TOPIC,
-            range_uuid: MetadataOf::RANGE,
-            replica_node_uuid: MetadataOf::NODE,
-            operator: "oncall".to_owned(),
-        });
-        let plain = source.read().await.unwrap().unwrap();
-        assert_eq!(plain.replica_node_uuid, MetadataOf::NODE);
-        assert_eq!(plain.accepted_mark, None);
     }
 
     /// #727: a candidate reads the whole chain in every round it verifies a
@@ -13652,6 +13921,7 @@ mod tests {
     mod behind;
     mod leader_waits;
     mod positions;
+    mod recorded_positions;
     mod round_epoch;
 
     /// An operator's grant is held against the replicas' answers once, and not

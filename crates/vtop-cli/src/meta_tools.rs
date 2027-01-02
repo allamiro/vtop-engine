@@ -324,9 +324,10 @@ pub enum MetaClusterCommand {
     },
     /// What each replica of a range confirmed, as the range's leaders reported
     /// it to metadata (from v0.14.0, feature level 12), and the mark: every
-    /// record below it was confirmed by a majority. A range with one replica
-    /// has none, and no election uses them yet. A position says what a replica
-    /// once confirmed, not what it holds now.
+    /// record below it was confirmed by a majority. A node that lacks one of
+    /// those does not lead. The leader of a range with one replica reports
+    /// none. A position says what a replica once confirmed, not what it holds
+    /// now.
     ReplicaPositions {
         #[command(flatten)]
         common: MetaCommonArgs,

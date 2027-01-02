@@ -70,8 +70,9 @@ pub use placement::{
     DEFAULT_PLACEMENT_WEIGHT, MAX_FAILURE_DOMAIN_BYTES, MAX_REPLICAS, MIN_PLACEMENT_WEIGHT,
 };
 pub use positions::{
-    ConfirmedOffset, FollowerPosition, PositionReport, RangeReplicaPositionsRecord, RecordedOffset,
-    RecordedPosition, MAX_RECORDED_POSITIONS, MAX_REPORTED_FOLLOWERS,
+    ConfirmedOffset, Disagreement, EpochOf, FollowerPosition, PositionReport,
+    RangeReplicaPositionsRecord, RecordedOffset, RecordedPosition, Standing,
+    MAX_RECORDED_POSITIONS, MAX_REPORTED_FOLLOWERS,
 };
 pub use raft::{
     start_meta_node, CommitReceipt, Consensus, ConsensusError, ConsensusResult, MemberVersionProbe,

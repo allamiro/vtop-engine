@@ -12,7 +12,8 @@
 //! report changes; `positions/model.rs` searches the orders of events that it
 //! has to survive.
 //!
-//! No election reads the record yet.
+//! A candidate reads them after it has fenced a majority, and measures its own log
+//! against them ([`RangeReplicaPositionsRecord::standing_of`]).
 
 use crate::command::{MetadataError, MAX_TRANSITION_QUORUM};
 use crate::wire::{put_i64, put_u16, put_u64, put_uuid, CodecError, Reader};
@@ -125,6 +126,11 @@ impl RecordedOffset {
         }
     }
 
+    /// The leader that stated it had written the record itself.
+    fn is_of_its_writer(&self) -> bool {
+        self.epoch == self.confirmed_under
+    }
+
     fn encode_into(&self, out: &mut Vec<u8>) {
         put_u64(out, self.offset);
         put_u64(out, self.epoch);
@@ -145,6 +151,38 @@ impl RecordedOffset {
             && self.confirmed_under > 0
             && self.confirmed_under <= reported_under
     }
+}
+
+/// The epoch that a log's own history gives the record at an offset, if it says.
+pub type EpochOf<'a> = &'a dyn Fn(u64) -> Option<u64>;
+
+/// Where a place was recorded under another epoch than the log in question has
+/// there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Disagreement {
+    /// The end of the place: the record in question is the one before it.
+    pub offset: u64,
+    pub recorded: u64,
+    /// `None` if the history of the log does not reach down to that record.
+    pub own: Option<u64>,
+}
+
+/// How the log of a candidate compares with what was recorded of the range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// It holds every record below the mark, as far as the record can tell. Where
+    /// an epoch is not known, that is by the offset alone.
+    HoldsTheMark,
+    /// It ends below the mark, so it lacks records that were acknowledged.
+    EndsBelow { mark: u64 },
+    /// It has another record than one that its leader wrote and a majority
+    /// confirmed. So it lacks that one.
+    AnotherRecord(Disagreement),
+    /// The mark was stated by a leader that had inherited the record there, under
+    /// the name that its own history has for it. This log has another name, or
+    /// none. It may be another record. It may also be the same one, sent by a
+    /// release before v0.8.0. Only the other replicas can tell.
+    AnotherName(Disagreement),
 }
 
 /// What one replica confirmed, as metadata keeps it.
@@ -277,6 +315,54 @@ impl RangeReplicaPositionsRecord {
             .binary_search_by_key(&node_uuid, |position| position.node_uuid)
             .ok()
             .map(|at| &self.positions[at].confirmed)
+    }
+
+    /// How a log that ends at `log_end` compares with this record. `epoch_of` is
+    /// its own history, and `None` if it has none at all. Then there is nothing to
+    /// compare but where it ends, and only an operator's word lets it lead.
+    ///
+    /// Every place that its leader wrote itself is compared, not only the mark.
+    /// Each was under the mark of its report, so it names an acknowledged record,
+    /// and every copy of one has the same epoch. That helps where the epoch at the
+    /// mark is not known or is another leader's name for it. A replica whose answer
+    /// agrees with such a log as far as both reach agrees with these places too. So
+    /// whether that one is behind is a matter of its offset.
+    ///
+    /// A history that does not reach down to the mark counts as another one there.
+    /// One that does not reach down to an older position says nothing about it: the
+    /// position may be of a replica that has been gone for long.
+    pub fn standing_of(&self, log_end: u64, epoch_of: Option<EpochOf<'_>>) -> Standing {
+        if log_end < self.mark.offset {
+            return Standing::EndsBelow {
+                mark: self.mark.offset,
+            };
+        }
+        let Some(epoch_of) = epoch_of else {
+            return Standing::HoldsTheMark;
+        };
+        let differs = |place: &RecordedOffset| {
+            let own = epoch_of(place.offset.checked_sub(1)?);
+            (place.epoch != 0 && own != Some(place.epoch)).then_some(Disagreement {
+                offset: place.offset,
+                recorded: place.epoch,
+                own,
+            })
+        };
+        let at_the_mark = differs(&self.mark);
+        if let Some(another) = at_the_mark.filter(|_| self.mark.is_of_its_writer()) {
+            return Standing::AnotherRecord(another);
+        }
+        let another = self
+            .positions
+            .iter()
+            .map(|position| &position.confirmed)
+            .filter(|place| place.is_of_its_writer())
+            .filter_map(differs)
+            .find(|found| found.own.is_some());
+        match another {
+            Some(another) => Standing::AnotherRecord(another),
+            None => at_the_mark.map_or(Standing::HoldsTheMark, Standing::AnotherName),
+        }
     }
 
     pub(crate) fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
@@ -439,6 +525,75 @@ mod tests {
         record().encode_into(&mut bytes).unwrap();
         assert_eq!(bytes.len(), 162);
         assert_eq!(decoded(&record()).unwrap(), record());
+    }
+
+    /// A log that ends at 600, by what its history says: where each epoch began.
+    fn standing(record: &RangeReplicaPositionsRecord, began: &[(u64, u64)]) -> Standing {
+        let epoch_of = |offset: u64| {
+            let owner = began.iter().rev().find(|(_, start)| *start <= offset);
+            owner.map(|(epoch, _)| *epoch)
+        };
+        record.standing_of(600, Some(&epoch_of))
+    }
+
+    /// The mark is of epoch 7, which wrote the record itself, and so is a position
+    /// at 320 of epoch 4 in the second half.
+    #[test]
+    fn a_log_is_measured_by_its_end_and_by_its_epochs() {
+        let another = |offset, recorded, own| Disagreement {
+            offset,
+            recorded,
+            own,
+        };
+        let mut record = record();
+        let cases = [
+            (vec![(4, 0), (7, 499)], Standing::HoldsTheMark),
+            // Its epoch 7 begins behind the record at the mark.
+            (
+                vec![(4, 0), (7, 500)],
+                Standing::AnotherRecord(another(500, 7, Some(4))),
+            ),
+            (
+                vec![(4, 0), (8, 400)],
+                Standing::AnotherRecord(another(500, 7, Some(8))),
+            ),
+            // It does not reach down to the mark.
+            (
+                vec![(8, 550)],
+                Standing::AnotherRecord(another(500, 7, None)),
+            ),
+        ];
+        for (began, expected) in cases {
+            assert_eq!(standing(&record, &began), expected, "{began:?}");
+        }
+        assert_eq!(
+            record.standing_of(499, None),
+            Standing::EndsBelow { mark: 500 }
+        );
+        assert_eq!(record.standing_of(500, None), Standing::HoldsTheMark);
+
+        // A later leader stated it under its own name for it, or without one.
+        record.mark.confirmed_under = 9;
+        record.positions[0].confirmed = record.mark;
+        let name = Standing::AnotherName(another(500, 7, Some(4)));
+        assert_eq!(standing(&record, &[(4, 0)]), name);
+        assert_eq!(
+            standing(&record, &[(8, 550)]),
+            Standing::AnotherName(another(500, 7, None))
+        );
+        record.mark.epoch = 0;
+        record.positions[0].confirmed = record.mark;
+        assert_eq!(standing(&record, &[(4, 0)]), Standing::HoldsTheMark);
+
+        // The position of node 12 is another leader's name for the record, and so
+        // no proof. The writer's own word is, whatever is known of the mark.
+        let wrong_at_320 = [(3, 0), (7, 400)];
+        assert_eq!(standing(&record, &wrong_at_320), Standing::HoldsTheMark);
+        record.positions[2].confirmed.confirmed_under = 4;
+        let lacks = Standing::AnotherRecord(another(320, 4, Some(3)));
+        assert_eq!(standing(&record, &wrong_at_320), lacks);
+        // A history that began later says nothing about it.
+        assert_eq!(standing(&record, &[(7, 400)]), Standing::HoldsTheMark);
     }
 
     /// The reader of a snapshot takes only what a renewal can have left.

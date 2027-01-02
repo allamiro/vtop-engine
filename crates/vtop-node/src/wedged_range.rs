@@ -53,7 +53,8 @@ use vtop_meta::{
     AdminLeaseView, AdminProposeResponse, AdminReadRangeLeaseResponse,
     AdminReadRangeTransitionsResponse, AdminTransitionView, AnswerLineage, MetaKey,
     MetaStateMachine, MetaValue, MetadataCommand, MetadataResponse, PromotionOutcome, RangeRecord,
-    TransitionOutcome, TransportResult, WireLogId, SUPPORTED_FEATURE_LEVEL,
+    RangeReplicaPositionsRecord, TransitionOutcome, TransportResult, WireLogId,
+    SUPPORTED_FEATURE_LEVEL,
 };
 use vtop_protocol::{ProduceRecord, RangeIdentity, ReplicaAppendRequest, MAX_REPLICA_EPOCH_STARTS};
 
@@ -62,6 +63,7 @@ mod full_history;
 mod inherited_records;
 mod lease_deadline;
 mod missing_records;
+mod recorded_mark;
 mod restored_disk;
 mod used_epochs;
 
@@ -361,6 +363,19 @@ impl LeaseMetadata for Metadata {
                 read_at_applied_index,
             },
         ))
+    }
+
+    async fn read_range_replica_positions(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<Option<RangeReplicaPositionsRecord>> {
+        self.reached()?;
+        Ok(self.read(|state, _| {
+            state
+                .range_replica_positions(topic_uuid, range_uuid)
+                .cloned()
+        }))
     }
 
     async fn read_range_transitions(

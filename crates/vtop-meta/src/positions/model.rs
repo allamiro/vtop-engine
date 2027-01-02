@@ -6,9 +6,10 @@
 //! and put back, a leader stops, and any replica stands for election before any
 //! of the others. A replica that is down is one that does not answer.
 //!
-//! What metadata keeps is computed by the code that ships
-//! ([`RangeReplicaPositionsRecord::after_renewal`]). The leader's and the
-//! candidate's half is not built yet. It is written here as rules, and each
+//! What metadata keeps, and how a candidate's log compares with it, is computed by
+//! the code that ships ([`RangeReplicaPositionsRecord::after_renewal`] and
+//! [`RangeReplicaPositionsRecord::standing_of`]). What the leader reports and what
+//! the candidate does with the answers is written here as rules, and each
 //! rule can be left out. With all of them, the only acknowledged record that a
 //! leader lacks is one of the known gap: a replica's disk went back over a
 //! record that was newer than its recorded position, and the leader was gone
@@ -25,11 +26,9 @@
 //! - A change of the replica set, a recorded set that differs from the
 //!   replicas, retention, and the record that a leader begins its epoch with in
 //!   a log of format 2.
-//! - Under which grant a place was stated ([`RecordedOffset::confirmed_under`]).
-//!   Only the searches with an operator carry it. In the others every renewal
-//!   repeats it as its own, and a reader compares the epoch also of a place that
-//!   a later leader only inherited. `an_inherited_mark_is_an_offset_alone` says
-//!   what it costs to leave that out.
+//! - Two replicas that have different names for one record. The candidate that has
+//!   another name than the mark waits for every replica then, for nothing, and no
+//!   search here says how long.
 //! - The check that metadata makes itself when a promotion is reported. The
 //!   candidate's own check stands for both.
 //! - A renewal that arrives late or twice. Each is applied at once, and its
@@ -39,8 +38,8 @@
 //!   attestation.
 
 use super::{
-    ConfirmedOffset, FollowerPosition, PositionReport, RangeReplicaPositionsRecord, RecordedOffset,
-    RecordedPosition,
+    ConfirmedOffset, EpochOf, FollowerPosition, PositionReport, RangeReplicaPositionsRecord,
+    RecordedOffset, RecordedPosition, Standing,
 };
 use crate::command::MetadataError;
 use std::collections::HashMap;
@@ -61,6 +60,10 @@ struct Record {
     /// but for a log that is older than the histories (0), and for one that was
     /// filed as a whole under an attested promotion.
     filed: u8,
+    /// A producer sent these bytes again after an answer that it did not get, and
+    /// another leader gave them the same offset. Two such records have the same
+    /// bytes, and what is below them need not be the same.
+    sent_again: bool,
 }
 
 impl Record {
@@ -81,10 +84,17 @@ impl Log {
         for epoch in epochs {
             log.push(Record {
                 epoch: *epoch,
-                again: false,
                 filed: *epoch,
+                ..Record::default()
             });
         }
+        log
+    }
+
+    /// The same records, and the last one is of bytes that were sent again.
+    fn and_the_last_was_sent_again(&self) -> Self {
+        let mut log = *self;
+        log.records[usize::from(self.len) - 1].sent_again = true;
         log
     }
 
@@ -152,6 +162,19 @@ impl Log {
         place.offset == 0
             || (self.len >= place.offset && (!rules.epoch_is_compared || !self.is_another(place)))
     }
+
+    /// How it compares with what metadata has, by the code that ships.
+    fn standing(&self, kept: &RangeReplicaPositionsRecord) -> Standing {
+        let epoch_of = |offset: u64| {
+            let record = self.held().get(offset as usize);
+            record.map(|record| u64::from(record.filed))
+        };
+        let history: Option<EpochOf<'_>> = match self.has_no_history() {
+            true => None,
+            false => Some(&epoch_of),
+        };
+        kept.standing_of(u64::from(self.len), history)
+    }
 }
 
 impl Log {
@@ -167,8 +190,7 @@ impl Log {
 struct Place {
     offset: u8,
     epoch: u8,
-    /// A later leader than the one that wrote the record stated it. Always false
-    /// with [`Rules::inherited_is_compared`].
+    /// A later leader than the one that wrote the record stated it.
     inherited: bool,
 }
 
@@ -279,10 +301,12 @@ struct Rules {
     each_grant_counts_anew: bool,
     /// Metadata keeps the larger of two positions.
     larger_is_kept: bool,
-    /// A place is compared by its epoch also where the leader that stated it had
-    /// inherited the record. No reader can do that for records that came from a
-    /// release before v0.8.0, or after an attestation.
-    inherited_is_compared: bool,
+    /// A candidate that has another name than the mark for the record there, where
+    /// the leader that stated it had inherited the record, leads only once every
+    /// replica has answered, or under an attestation.
+    another_name_waits: bool,
+    /// It waits also if it has the same bytes at the mark.
+    the_same_bytes_are_no_proof: bool,
     /// A replica without a history that is promoted under a plain attestation
     /// leaves the epochs unknown.
     attested_epochs_are_forgotten: bool,
@@ -307,18 +331,13 @@ impl Rules {
         not_above_the_mark: true,
         each_grant_counts_anew: true,
         larger_is_kept: true,
-        inherited_is_compared: true,
+        another_name_waits: true,
+        the_same_bytes_are_no_proof: true,
         attested_epochs_are_forgotten: true,
         a_history_keeps_the_epochs: true,
         filed_is_not_stated: true,
         acceptance_need_not_be_named: true,
         lone_leader_renews_first: true,
-    };
-
-    /// As [`Self::ALL`], for a range that an operator may have to help.
-    const ATTESTED: Rules = Rules {
-        inherited_is_compared: false,
-        ..Rules::ALL
     };
 }
 
@@ -394,6 +413,32 @@ fn node(index: u8) -> Uuid {
     Uuid::from_u128(u128::from(index) + 1)
 }
 
+/// What metadata has, as it keeps it. The model has of the grant that stated a
+/// place only whether it was a later one than that of the record.
+fn recorded(world: &World, bounds: Bounds) -> Option<RangeReplicaPositionsRecord> {
+    let epoch = u64::from(world.epoch);
+    let recorded = |place: Place| RecordedOffset {
+        offset: u64::from(place.offset),
+        epoch: u64::from(place.epoch),
+        confirmed_under: match place.inherited || place.epoch == 0 {
+            true => epoch,
+            false => u64::from(place.epoch),
+        },
+    };
+    (world.kept.mark.offset > 0).then(|| RangeReplicaPositionsRecord {
+        reported_under: epoch,
+        reported_at_ms: 0,
+        mark: recorded(world.kept.mark),
+        positions: (0..bounds.replicas)
+            .filter(|index| world.kept.positions[usize::from(*index)].offset > 0)
+            .map(|index| RecordedPosition {
+                node_uuid: node(index),
+                confirmed: recorded(world.kept.positions[usize::from(index)]),
+            })
+            .collect(),
+    })
+}
+
 /// What metadata has after the leader's renewal, by the code that ships.
 fn after_renewal(
     world: &World,
@@ -421,26 +466,7 @@ fn after_renewal(
             confirmed: place(leader.confirmed[usize::from(follower)].min(mark)),
         })
         .collect();
-    let recorded = |place: Place| RecordedOffset {
-        offset: u64::from(place.offset),
-        epoch: u64::from(place.epoch),
-        confirmed_under: match place.inherited || rules.inherited_is_compared {
-            true => epoch,
-            false => u64::from(place.epoch).max(1),
-        },
-    };
-    let current = (world.kept.mark.offset > 0).then(|| RangeReplicaPositionsRecord {
-        reported_under: epoch,
-        reported_at_ms: 0,
-        mark: recorded(world.kept.mark),
-        positions: (0..bounds.replicas)
-            .filter(|index| world.kept.positions[usize::from(*index)].offset > 0)
-            .map(|index| RecordedPosition {
-                node_uuid: node(index),
-                confirmed: recorded(world.kept.positions[usize::from(index)]),
-            })
-            .collect(),
-    });
+    let current = recorded(world, bounds);
     let report = PositionReport {
         holder_node_uuid: node(leader.node),
         fencing_epoch: epoch,
@@ -465,9 +491,7 @@ fn after_renewal(
     let back = |recorded: &RecordedOffset| Place {
         offset: recorded.offset as u8,
         epoch: recorded.epoch as u8,
-        inherited: !rules.inherited_is_compared
-            && recorded.epoch != 0
-            && recorded.epoch != recorded.confirmed_under,
+        inherited: recorded.epoch != 0 && recorded.epoch != recorded.confirmed_under,
     };
     let mut kept = Kept {
         mark: back(&record.mark),
@@ -538,9 +562,22 @@ fn elect(world: &World, candidate: u8, voters: u8, rules: Rules, bounds: Bounds)
         answers.push((*voter, world.logs[usize::from(*voter)].len, proven));
     }
     let kept = world.kept;
-    if rules.candidate_holds_the_mark && !accepted && !own.holds(kept.mark, rules) {
-        return (world, false);
-    }
+    let standing = recorded(&world, bounds).map(|kept| own.standing(&kept));
+    let may_lead = match standing.filter(|_| rules.candidate_holds_the_mark && !accepted) {
+        None | Some(Standing::HoldsTheMark) => Some(true),
+        Some(Standing::EndsBelow { .. }) => Some(false),
+        Some(Standing::AnotherRecord(_)) => Some(!rules.epoch_is_compared),
+        // Whether everybody answered is known below.
+        Some(Standing::AnotherName(found)) => {
+            let at = found.offset as usize - 1;
+            let sent_again = |log: &Log| log.held().get(at).is_some_and(|it| it.sent_again);
+            let same_bytes = sent_again(&own) && sent_again(&world.acknowledged);
+            let waits = rules.another_name_waits
+                && rules.epoch_is_compared
+                && (rules.the_same_bytes_are_no_proof || !same_bytes);
+            (!waits).then_some(true)
+        }
+    };
     let behind = |voter: u8, rules: Rules| {
         let log = world.logs[usize::from(voter)];
         voter != candidate && log.len > 0 && !log.holds(kept.positions[usize::from(voter)], rules)
@@ -549,6 +586,9 @@ fn elect(world: &World, candidate: u8, voters: u8, rules: Rules, bounds: Bounds)
         && answers
             .iter()
             .all(|(_, end, proven)| *proven && (!rules.beyond_every_answer || *end <= own.len));
+    if !may_lead.unwrap_or(everyone || attested.is_some()) {
+        return (world, false);
+    }
     let has_records = rules.candidate_holds_the_mark && kept.mark.offset > 0;
     let counts = |voter: u8, end: u8, proven: bool| {
         let set_aside = rules.behind_is_set_aside && !everyone && behind(voter, rules);
@@ -561,9 +601,10 @@ fn elect(world: &World, candidate: u8, voters: u8, rules: Rules, bounds: Bounds)
         let unknown = own.has_no_history() || world.logs[usize::from(voter)].has_no_history();
         attested.is_some() && (proven || unknown) && !counts(voter, end, proven)
     };
-    let named = answers
-        .iter()
-        .any(|(voter, end, proven)| made_up(*voter, *end, *proven));
+    let named = (may_lead.is_none() && !everyone)
+        || answers
+            .iter()
+            .any(|(voter, end, proven)| made_up(*voter, *end, *proven));
     let counted: Vec<(u8, u8)> = answers
         .iter()
         .filter(|(voter, end, proven)| {
@@ -739,6 +780,7 @@ fn lead(
             epoch: world.epoch,
             again: leader.unseen,
             filed: world.epoch,
+            sent_again: false,
         });
         next.rewritten |= leader.unseen && own.len < world.acknowledged.len;
         // What the only replica has synced is acknowledged.
@@ -862,6 +904,12 @@ fn judge(world: &World, bounds: Bounds) -> Option<Wrong> {
         }
         let has_it = log.common(&world.acknowledged) >= place.offset;
         if place.offset > 0 && has_it && log.is_another(place) {
+            return Some(Wrong::TakenForAnother);
+        }
+        // A candidate is measured against the places of all the others.
+        let has_all = log.common(&world.acknowledged) >= world.kept.mark.offset;
+        let standing = recorded(world, bounds).map(|kept| log.standing(&kept));
+        if has_all && matches!(standing, Some(Standing::AnotherRecord(_))) {
             return Some(Wrong::TakenForAnother);
         }
     }
@@ -1353,7 +1401,7 @@ fn an_attestation_and_an_accepted_loss_leave_only_the_gap() {
             },
         ),
     ] {
-        let found = search(start, Rules::ATTESTED, OPERATOR);
+        let found = search(start, Rules::ALL, OPERATOR);
         assert!(found.worlds > 1_000, "{name}: {} worlds", found.worlds);
         assert_eq!(found.kinds(), vec![Wrong::Gap], "{name}: {:?}", found.wrong);
     }
@@ -1373,14 +1421,14 @@ fn an_epoch_from_before_an_attestation_takes_a_record_for_another() {
             "the epochs are forgotten",
             Rules {
                 attested_epochs_are_forgotten: false,
-                ..Rules::ATTESTED
+                ..Rules::ALL
             },
         ),
         (
             "the new name is not stated",
             Rules {
                 filed_is_not_stated: false,
-                ..Rules::ATTESTED
+                ..Rules::ALL
             },
         ),
     ] {
@@ -1409,36 +1457,76 @@ fn from_a_replaced_record() -> World {
     world
 }
 
-/// What it costs that an epoch is unknown, or not compared because the leader
-/// that stated it had inherited the record. The offset alone is left, and an old
-/// copy with another record at just that offset satisfies it. It lasts until a
-/// record of the new leader is confirmed.
-#[test]
-fn an_inherited_mark_is_an_offset_alone() {
-    let bounds = Bounds {
-        epochs: 4,
-        depth: 7,
-        ..THREE
-    };
-    let start = from_a_replaced_record();
-    let all = search(start, Rules::ALL, bounds);
+const AN_OLD_COPY_STANDS: Bounds = Bounds {
+    epochs: 4,
+    depth: 7,
+    ..THREE
+};
+
+fn expect_only_the_gap_from_an_old_copy(what: &str, start: World, rules: Rules, bounds: Bounds) {
+    let found = search(start, rules, bounds);
     assert!(
-        !all.kinds().contains(&Wrong::LacksTheMark),
-        "{:?}",
-        all.wrong
+        found.kinds().iter().all(|kind| *kind == Wrong::Gap),
+        "{what}: {:?}",
+        found.wrong
     );
+}
+
+/// Node 0 confirmed the second record to node 1, which wrote it, and leads next. So
+/// the mark it states is another leader's record. Then its old copy is put back,
+/// which has another record there, and node 1 does not answer. As an offset alone
+/// the mark would be satisfied, and node 2 would vote for it.
+#[test]
+fn a_candidate_with_another_name_for_the_mark_waits_for_every_replica() {
+    let start = from_a_replaced_record();
+    let bounds = AN_OLD_COPY_STANDS;
+    expect_only_the_gap_from_an_old_copy("it waits", start, Rules::ALL, bounds);
+    let rules = Rules {
+        another_name_waits: false,
+        ..Rules::ALL
+    };
+    expect_without("it waits", start, rules, bounds, Wrong::LacksTheMark);
+}
+
+/// The same, and both second records are the same bytes: a producer sent them
+/// again after its first leader was gone. What is below them is not the same. The
+/// second leader wrote both of its records anew, so a comparison of the last
+/// record, or of a digest of it, finds no difference where the first one is lost.
+#[test]
+fn the_same_bytes_at_the_mark_do_not_prove_what_is_below() {
+    let mut start = from_a_replaced_record();
+    let newer = Log::of(&[2, 2]).and_the_last_was_sent_again();
+    start.acknowledged = newer;
+    start.logs[0] = newer;
+    start.logs[1] = newer;
+    start.disk = Disk::Copied(Copied {
+        node: 0,
+        log: Log::of(&[1, 1]).and_the_last_was_sent_again(),
+        led: None,
+    });
+    let bounds = AN_OLD_COPY_STANDS;
+    expect_only_the_gap_from_an_old_copy("it waits", start, Rules::ALL, bounds);
+    let rules = Rules {
+        the_same_bytes_are_no_proof: false,
+        ..Rules::ALL
+    };
     expect_without(
-        "the epoch of an inherited record is compared",
+        "the same bytes are no proof",
         start,
-        Rules::ATTESTED,
+        rules,
         bounds,
         Wrong::LacksTheMark,
     );
+}
 
-    // The same where the epoch was known, and an operator's word made it
-    // unknown. Node 2 has a new disk, so node 1 leads only with such a word.
-    // Inherited records are compared here, or they would be a second way. Node 1
-    // has a history, so its epochs need not be forgotten, and are not.
+/// What it costs that an epoch is unknown. The offset alone is left, and an old
+/// copy with another record at just that offset satisfies it. It lasts until a
+/// record of the new leader is confirmed. Here the epoch was known, and an
+/// operator's word made it unknown. Node 2 has a new disk, so node 1 leads only
+/// with such a word. It has a history, so its epochs need not be forgotten, and
+/// are not.
+#[test]
+fn a_mark_without_an_epoch_is_an_offset_alone() {
     let mut start = from_a_replaced_record();
     start.logs[2] = Log::default();
     start.kept.mark = place(2, 2);
@@ -1446,14 +1534,9 @@ fn an_inherited_mark_is_an_offset_alone() {
     start.kept.positions[1] = place(2, 2);
     let bounds = Bounds {
         operator: true,
-        ..bounds
+        ..AN_OLD_COPY_STANDS
     };
-    let found = search(start, Rules::ALL, bounds);
-    assert!(
-        !found.kinds().contains(&Wrong::LacksTheMark),
-        "{:?}",
-        found.wrong
-    );
+    expect_only_the_gap_from_an_old_copy("with a history", start, Rules::ALL, bounds);
     let always = Rules {
         a_history_keeps_the_epochs: false,
         ..Rules::ALL
@@ -1494,13 +1577,13 @@ fn the_only_replica_leads_again_once_its_loss_is_accepted() {
         epoch: 1,
         ..World::default()
     };
-    let found = search(start, Rules::ATTESTED, bounds);
+    let found = search(start, Rules::ALL, bounds);
     assert!(found.worlds > 100, "{} worlds", found.worlds);
     assert_eq!(found.kinds(), vec![Wrong::Gap], "{:?}", found.wrong);
 
     let named = Rules {
         acceptance_need_not_be_named: false,
-        ..Rules::ATTESTED
+        ..Rules::ALL
     };
     expect_without(
         "a promotion need not name the accepted loss",
@@ -1513,7 +1596,7 @@ fn the_only_replica_leads_again_once_its_loss_is_accepted() {
     // enough. Nothing makes a leader wait today.
     let writes = Rules {
         lone_leader_renews_first: false,
-        ..Rules::ATTESTED
+        ..Rules::ALL
     };
     expect_without(
         "it renews before it writes",
