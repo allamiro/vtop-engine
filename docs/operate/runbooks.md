@@ -2246,6 +2246,139 @@ acknowledged. The action is the same, free space, then wait.
 **When it is safe to ignore.** When it clears by itself and the disk has room
 again. While it is 1, the range has no margin for another failure.
 
+## VtopMetadataBehind
+
+**What it means.** Metadata has the range at a lower fencing epoch than a replica
+has. Metadata grants the epochs and only counts up. So this is a sign that metadata
+was put back from an older copy. It is no proof: a node that asks other metadata than
+before looks the same, and so does a `fencing_epoch` in a replica's configuration that
+is above metadata's epoch. The alert names the node that noticed. Which replicas have
+the higher epoch is in its log. The gauge is there from v0.14.0.
+
+**What the node already did.** It stopped following metadata for this range. It takes
+no record and no fence at a later epoch. If it led, it stopped serving. It does not
+renew the lease and takes no new epoch. A node that knows the number only from another
+replica asks that one again each time, and goes on once nobody names it any more.
+Each such node logs an ERROR line that begins
+`metadata is older than the replicas of this range`, at most every 30 seconds, with
+`recorded_epoch` (metadata's), `known_epoch` and the replicas in `named_by`. Those are
+the ones that answered, so it can name fewer than there are. The node keeps asking
+metadata, after a few seconds only about every 8 seconds, so that many stopped ranges
+do not overload it. It can take 10 seconds until a node notices what you did.
+
+**What to check.** In this order, and before you restore anything:
+
+| What you find | What to do |
+|---|---|
+| The node's `metadata` addresses are of another cluster, or changed | Correct them and restart the node |
+| Nobody touched metadata, and `fencing_epoch` in the configuration of a replica in `named_by` is above `recorded_epoch` | Nothing is wrong with metadata. Lower it to `recorded_epoch` and restart that replica |
+| Nobody touched metadata, no `fencing_epoch` is that high, and with every replica running `named_by` has only one. Its history is from before the range had leases, or its `fencing_epoch` was lowered since | Nothing is wrong with metadata. Rebuild that replica from the leader (`vtopctl node repair`), and do it before you restart or move the leader: that replica pages from its start, the leader goes on, but the next election stops while it is up. If there is no leader, stop that replica: the others can then elect one |
+| Somebody put the metadata nodes' directories back from a copy, or started them on other disks | Stop the data nodes, and keep them stopped every time you put a copy in place, also a second one. Keep every disk, the metadata voters' too. Put back the directories that the voters had before, or a newer copy, and follow [the metadata tier](backup-and-recovery.md#the-metadata-tier). With metadata that is as new as the replicas, the nodes go on by themselves |
+| The metadata that the replicas followed is lost | The next paragraph |
+
+**The last resort.** An older copy has forgotten more than the number: which
+replicas the range has, and what was acknowledged. There is
+[no tested way to go on with it](backup-and-recovery.md#the-metadata-tier), and it
+can lose acknowledged records. If nothing newer is left, and only then:
+
+1. **Make copies first.** Stop every data node and every metadata node. Copy every
+   `data_dir` and the directory of every metadata node, and keep the copies until the
+   recovery is finished and you have checked your data. They are the only way back from a
+   wrong choice. Delete nothing, neither there nor in the originals.
+
+   Then start the metadata role alone, and no data node. If both roles run in one node
+   (`vtop-node node`), [this page](metadata-without-a-leader.md#7-start-these-voters-and-check)
+   shows how to start only the metadata role. With the Helm chart this works in the mode
+   `separated`: scale up only the StatefulSet whose name ends in `-meta`. In the
+   default mode, `colocated`, both roles start together, and there are no tried steps to
+   start one alone. Stop here then, and get help.
+2. Check that every data node runs v0.14.0 or later. An older one does not stop: it
+   counts the metadata past the number, and can lead.
+3. Compare the replica set that `vtopctl meta replica-set` prints with the one the
+   data nodes are configured with. If they differ, do not go on.
+4. Now start the data role too, on every replica that still has its own disk. Do not start
+   one whose `data_dir` is empty or was put back from a copy: its answer would count in
+   step 8. A StatefulSet cannot leave one out in the middle, so get help if it would start
+   such a replica. Wait until each of those you started shows the gauge or the same epoch
+   as metadata. Nobody leads meanwhile.
+
+   If the log says `replicas of this range hold a much newer epoch than metadata has
+   granted` instead, metadata has no promotion of the range. No node shows the gauge then.
+   Go on once every replica runs, and read `held_epoch` for `known_epoch`.
+5. Compare `known_epoch` with `recorded_epoch` in the ERROR line. If they are far apart,
+   look for a mistyped `fencing_epoch` in the configuration of the replicas in `named_by`,
+   and correct that instead. There is no limit to how far the node climbs in step 8. No
+   epoch can be given back, and below metadata feature level 11 each one leaves a record
+   in metadata.
+6. **Choose the replica. No later step finds a wrong choice, and every record that the
+   chosen one does not hold can be lost.** Neither the highest offset nor the highest
+   `known_epoch` is enough. An old leader can have a longer log with records that were
+   never acknowledged, and a replica can have heard of an epoch without having its records.
+
+   Take the one that led last, if it still has the disk it led with. In your Prometheus
+   that is the last one with `vtop_broker_lease_active` 1. Do not go by `vtopctl meta
+   transitions`, since the older copy does not have the last leaders. Then check it on the
+   copies from step 1, with [`vtopctl segment compare`](compare-replicas.md) for each two
+   of them:
+
+    - Find the epoch of each replica's last record. The line `log:` has the offsets of its
+      records. `epoch history:` has each epoch and the offset from which on it counts. Take
+      the last epoch that begins at or before the last offset of the log. One that begins
+      after it has no record.
+    - The chosen replica must have the highest of these epochs. No other with the same
+      epoch may have a longer log.
+    - `mark:` says up to where a replica knew that records were acknowledged. In none of
+      them may it be more than one above the last offset of the chosen one's log.
+
+   **Do not go on, and get help,** if one of these is not so, if the disk of the last
+   leader is gone or was put back from a copy, if the comparison says `epoch history: none`,
+   `marked as broken`, `COULD NOT BE READ` or `NOT KNOWN`, or if it lists other records at the same offset that
+   are `filed under` the same epoch.
+7. Check that the chosen replica can lead. It must run as `role: candidate`, or be the one
+   with `role: leader`: a `role: follower` never asks to lead. And it must reach every
+   other replica that you started in step 4. Check from its host that their replication
+   addresses answer.
+8. Name it with `vtopctl node promote-unproven`, while it runs
+   ([the command](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)). That node
+   takes epochs until one is above all that the replicas name, about 256 on each poll, and
+   asks to lead above it.
+
+   **Do not count on a refusal if you named the wrong one.** The others are asked only
+   where their logs end, and a majority is enough. With this command a replica counts also
+   if its history does not fit, if it is empty, or if it was put back from a copy.
+9. If it is refused all the same, do not repeat the command and do not name another one
+   yet. Find out why: the reason is in the node's log and in
+   `vtop_broker_promotion_refusals_total`, and
+   [VtopPromotionsRefused](#vtoppromotionsrefused) explains each.
+
+It needs metadata feature level 8 in the older copy. An attestation does not count if it
+can be one that was used before: metadata had it already when the node stopped, or it
+came with a copy that was put in place since. The node logs a warning that says so, with
+`attested_at_ms` and `stopped_at_ms`. Give yours again then, without the `--request-id` of
+the first time: with it, it is the same one and never counts. You have to give it again
+too if the node restarts before it leads.
+
+If `attested_at_ms` is before `stopped_at_ms` although you gave it later, a clock was
+wrong, and giving it again is not enough:
+
+- **The clock of the machine you give it on is more than 5 seconds behind.** Correct that
+  clock first, or wait until it has passed `stopped_at_ms`, and then give it again. Do not
+  restart the node for this, since that makes `stopped_at_ms` later.
+- **The node's clock was ahead when it stopped, and has been corrected since.** Restart the
+  node, wait until it logs the ERROR line, and give it again.
+
+If the node logs that it was named and waits for the lease of the node in `held_by`, and
+that lease has no end, an operator's program granted it before the copy was made. Give it
+back as in
+[Troubleshooting](troubleshooting.md#a-range-without-a-leader-after-its-node-restarted).
+
+**When it clears by itself.** When metadata is as new as the replicas again. It also
+clears when metadata has counted past the number, whoever made it do that. **Then
+nothing shows any more that it is older.** So do not take a cleared alert for a
+repaired cluster unless you know why it cleared.
+
+**When it is safe to ignore.** Never.
+
 ## VtopRangeLogFailing
 
 **What it means.** For a minute the storage under a data node replica has
@@ -2653,6 +2786,7 @@ serve. `vtopctl meta range-lease --config <meta client yaml> --topic-uuid ...
 | `vtopctl meta range-lease` prints `expires_at_ms=never` | An administrative lease. It never runs out, so no other replica takes over, and its holder does not lead again after a crash | [Give the lease back](troubleshooting.md#a-range-without-a-leader-after-its-node-restarted) |
 | The last lines say `opening range ...` and no `range ... is open` follows | The node reads the whole range before it serves it, about 3 s (1 KiB records) to 8 s (100-byte records) for each GiB on [the 4-vCPU runner that was measured](../LIVE_CHAOS_VALIDATION.md#the-time-grows-with-the-retained-range). From v0.13.0 a node logs this for a range of 256 MiB or more; an earlier one takes twice as long and logs nothing | Wait: a restart begins again. Later, lower `retention.max_total_bytes` if a takeover must be shorter |
 | The last line says `another process holds .../data.lock`, and the node ends after 10 seconds (from v0.13.0) | Another process has this data directory: a node that already runs, one that was paused or hangs in the disk, or a `vtopctl` command. On NFS it can also be a machine that died. This one has changed nothing | `fuser` or `lsof` on that file names it, on the machine where it runs. End it if it should not run. Do not delete the file ([One process on a data directory](../deploy/cluster-plane.md#one-process-on-a-data-directory)) |
+| `vtop_broker_metadata_behind` is 1, or an ERROR line begins `metadata is older than the replicas of this range` (from v0.14.0) | Metadata was put back from an older copy, or the node asks other metadata than before. No replica follows it | Stop the data nodes, keep every disk, and put the newer metadata back ([VtopMetadataBehind](#vtopmetadatabehind)) |
 | `vtop_broker_epoch_history_write_pending` is 1 | This replica's disk refuses a write. It gives no vote and cannot lead until there is room | Free space on it, then wait. It needs no repair ([VtopEpochHistoryWritePending](#vtopepochhistorywritepending)) |
 | `vtop_broker_promotion_refusals_total` rises | The replicas cannot prove what was acknowledged | Follow [VtopPromotionsRefused](#vtoppromotionsrefused) for that `reason` |
 | Replicas of the range are down | Too few are left to lead | Start those that still have the disk they had, the last leader first. One whose disk was lost, replaced or restored from a copy stays stopped: follow [a replica's disk was lost](lost-replica-disk.md) |

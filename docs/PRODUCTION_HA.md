@@ -1701,7 +1701,10 @@ Short procedures now; expand into a full ops runbook before go-live.
     grants epochs a second time, and only the replicas still know them. The
     replica leads only under an epoch above every one that a majority may have
     followed, and takes the next one at once if a grant is too low, up to 256
-    of them. This has these effects:
+    of them. From v0.14.0 it does not do that where metadata is older than the
+    replicas, but stops
+    ([The metadata tier](operate/backup-and-recovery.md#what-an-older-copy-no-longer-knows)).
+    Asking has these effects:
     - **It takes no epoch while too few replicas answer.** It needs a majority
       that could vote for it, itself included. Among them must be enough that
       can say which epochs they know: a majority too, or one in a range of two
@@ -1732,8 +1735,10 @@ Short procedures now; expand into a full ops runbook before go-live.
       of the range one.
 
     A range with one replica asks nobody: no other replica can hold different
-    records under the same epoch. Nor does a replica that has records and no
-    epoch history: it can lead only under the override below.
+    records under the same epoch. A replica that has records and no epoch history
+    does not go by what the others say, since it can lead only under the override
+    below. From v0.14.0 it asks them all the same, and stops like any other if one of
+    them shows that metadata is older.
   - **A replica that was refused does not take the lease again until
     something changes, or a wait has run out (#727).** Every lease it takes
     and cannot serve adds an epoch to the live replicas' histories, which hold
@@ -1753,10 +1758,13 @@ Short procedures now; expand into a full ops runbook before go-live.
     - If the replicas it needs hold a newer epoch than metadata has granted, it
       takes the epochs in between and leads above them, with a WARN line that
       names both. If they are more than 256 epochs ahead it takes none, and logs
-      an error: metadata and replicas do not belong together. If `named_by` in that
-      line is empty, the node was named with `promote-unproven` and heard the number
-      earlier, from a replica that does not answer now or was repaired since. Restart
-      the node once that replica is repaired. Otherwise, if
+      an error: metadata and replicas do not belong together. From v0.14.0 a node
+      that was named with `promote-unproven` goes on however far that is, about 256
+      epochs on each poll, so correct a mistyped `fencing_epoch` first. Up to
+      v0.13.x it does not, and if `named_by` in that line is empty, the node was
+      named with `promote-unproven` and heard the number earlier, from a replica that
+      does not answer now or was repaired since. Restart the node once that replica is
+      repaired. Otherwise, if
       `fencing_epoch` in a replica's configuration is above metadata's epoch for
       the range, lower it to that epoch and restart the replica. If it is not,
       metadata was replaced by an older or a new copy while the replicas ran.
@@ -1767,6 +1775,15 @@ Short procedures now; expand into a full ops runbook before go-live.
       before you start a data node again. A shorter gap has the same two
       causes. With the second one, stop the data nodes too: the numbers are new
       again, and what else the copy has forgotten stays forgotten.
+      **From v0.14.0** it takes no epoch for this where metadata has a promotion of
+      the range and a replica has the newer epoch in its history. It stops, as does
+      every replica that finds metadata below its own history
+      ([VtopMetadataBehind](operate/runbooks.md#vtopmetadatabehind)). It still climbs in
+      a range that nobody led since it has leases, above a `fencing_epoch` that it is
+      configured with itself, and if an operator names it after that, which is a
+      [last resort](operate/runbooks.md#vtopmetadatabehind) with steps before it. A
+      `fencing_epoch` above metadata's in the configuration of another replica stops it
+      too, while one of the replicas is missing: lower it as above.
     - If the replicas' answers promised a majority and the campaign did not get
       it, as with a replica that keeps crashing at start, the next such answers
       must last for one lease lifetime first, doubling each time. A replica that

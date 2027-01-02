@@ -42,6 +42,7 @@ vtop_broker_memory_queue_depth gauge
 vtop_broker_memory_rejections_total counter reason
 vtop_broker_memory_used_bytes gauge scope
 vtop_broker_meta_fencing_epoch gauge range,topic
+vtop_broker_metadata_behind gauge range,topic
 vtop_broker_next_offset gauge range,topic
 vtop_broker_produce_phase_seconds_total counter phase
 vtop_broker_produced_bytes_total counter

@@ -590,6 +590,41 @@ more than 64 were passed over. On a range that nobody writes to that can be long
 one record with any producer ends it. See
 [Promotion boundary stuck](https://github.com/allamiro/vtop-engine/blob/main/observability/README.md#promotion-boundary-stuck).
 
+**From v0.14.0 a node stops when it finds that metadata is older than the replicas.**
+It compares the epoch that metadata has for the range with the one in its own history,
+and a node that asks to lead compares it with those of the others too. If metadata is
+lower, the node does not follow it: it takes no writes of the range, gives no vote and
+does not ask to lead. The exception is a node that an operator names with
+`promote-unproven`, [the last resort](runbooks.md#vtopmetadatabehind). A node that
+stops logs an error that begins `metadata is older than the replicas of this range`,
+and `vtop_broker_metadata_behind` is 1
+([VtopMetadataBehind](runbooks.md#vtopmetadatabehind)). Newer metadata ends that by
+itself. This is a sign of an older copy and no proof: a wrong metadata address, or a
+`fencing_epoch` that is set too high, looks the same. It does not make an older copy
+safe, and it does not see all of them:
+
+- **Metadata that has counted past the number.** The copy looks as new as the replicas
+  then, and what it has forgotten stays forgotten. A data node of an earlier release does
+  that, so upgrade every data node. So do the grants described below.
+- **A copy in which the range was never led.** The node climbs above the replicas' numbers,
+  as from v0.13.0.
+- **Replicas that do not know the number, or do not answer.** That is one that lost its
+  disk, has a broken history or is down. A replica that was behind when the last leader came
+  has its epoch only in the file `fencing-epochs.leader`. Its word does not count against a
+  majority that knows nothing of it.
+- **A node that cannot hear the replica with the number.** It asks to lead, and takes an
+  epoch for that. Nodes that heard the number give it no vote, but a majority of others
+  that did not can. And each epoch it takes brings metadata nearer to the number.
+- **A second restore** is found as the first is, as long as that copy is below the replicas
+  too. Stop the data nodes for that one as well. It can bring back a `promote-unproven`
+  that was used before. A node that runs meanwhile does not count that one if metadata's
+  log position is lower than the last one it saw, or if the time of the
+  `promote-unproven` is before the node stopped. So one case is left: the position is
+  not lower, and the clock it was given by was ahead.
+- **A restart** of one node or of all of them changes nothing: the histories are on the
+  disks. Only an operator's word is not remembered. If the node that was named restarts
+  before it leads, name it again.
+
 So the steps below stay as they are.
 
 ### If a majority of the voters is really gone
@@ -626,7 +661,7 @@ do not make an old copy safe.
 
 | What you find | What it means |
 |---|---|
-| A replica's epoch is higher than metadata's | The copy is too old. The next grants repeat numbers that were used, and nodes from v0.13.0 on pass over them only as far as [described above](#what-an-older-copy-no-longer-knows). **Do not start the data nodes.** There is no tested way to continue |
+| A replica's epoch is higher than metadata's | The copy is too old. The next grants repeat numbers that were used, and nodes from v0.13.0 on pass over them only as far as [described above](#what-an-older-copy-no-longer-knows). From v0.14.0 a node stops instead. **Do not start the data nodes.** There is no tested way to continue. [The last resort](runbooks.md#vtopmetadatabehind) can lose acknowledged records |
 | They are equal | The next grant is a new number. What else changed since the copy was made is still missing, and nothing shows it. There is no tested way to continue here either |
 | Metadata's epoch is higher | The same as equal |
 | You could not read the epoch of a replica | You do not know. Treat it as higher |

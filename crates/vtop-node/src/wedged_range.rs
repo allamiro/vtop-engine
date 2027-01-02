@@ -24,9 +24,11 @@
 
 use crate::lease_agent::{
     virtual_clock, CandidateLocalView, Enough, EpochAnswer, KnownReplicas, LeaseAgent,
-    LeaseAgentConfig, LeaseMetadata, LeasePublisher, LedGrant, PeekedReplica, PromotionRefusals,
-    QuorumProbe, ReplicaPeek, StandDownSignal, BLIND_CAMPAIGN_FIRST,
+    LeaseAgentConfig, LeaseMetadata, LeasePublisher, LedGrant, MetadataBehind, OwnEpochs,
+    PeekedReplica, PromotionRefusals, QuorumProbe, ReplicaPeek, StandDownSignal,
+    BLIND_CAMPAIGN_FIRST,
 };
+use crate::lease_watcher::{FollowerLeasePublisher, LeaseWatcher, LeaseWatcherConfig};
 use crate::promotion::{fenced_lineage, ReplicaProbe};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -125,6 +127,17 @@ pub(crate) struct Metadata {
     holds_back: tokio::sync::watch::Sender<Option<Uuid>>,
     /// Every request for a grant: its id, and when it was made.
     grants_asked: Mutex<Vec<(Uuid, i64)>>,
+    asked: Mutex<Asked>,
+}
+
+/// How often metadata was asked what.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Asked {
+    leases: u32,
+    attestations: u32,
+    grants: u32,
+    /// The most grants that one answer may have.
+    grants_at_once: u16,
 }
 
 #[derive(Default)]
@@ -145,6 +158,7 @@ impl Metadata {
             loses_a_grant: AtomicBool::default(),
             holds_back: tokio::sync::watch::Sender::new(None),
             grants_asked: Mutex::default(),
+            asked: Mutex::default(),
         });
         let env = |request| CommandEnvelope {
             request_id: Uuid::from_u128(request),
@@ -301,6 +315,7 @@ impl LeaseMetadata for Metadata {
         _range_uuid: Uuid,
     ) -> TransportResult<AdminReadRangeLeaseResponse> {
         self.reached()?;
+        self.asked.lock().unwrap().leases += 1;
         let range = self.range();
         Ok(AdminReadRangeLeaseResponse {
             found: true,
@@ -336,6 +351,7 @@ impl LeaseMetadata for Metadata {
         topic_uuid: Uuid,
         range_uuid: Uuid,
     ) -> TransportResult<AdminReadPromotionAttestationResponse> {
+        self.asked.lock().unwrap().attestations += 1;
         let left = self.tells_attestations.load(Ordering::SeqCst);
         if left == 0 {
             return Err(TransportError::Closed);
@@ -357,6 +373,11 @@ impl LeaseMetadata for Metadata {
         from_epoch: u64,
         limit: u16,
     ) -> TransportResult<AdminReadRangeTransitionsResponse> {
+        {
+            let mut asked = self.asked.lock().unwrap();
+            asked.grants += 1;
+            asked.grants_at_once = asked.grants_at_once.max(limit);
+        }
         if self.tells_no_grants.load(Ordering::SeqCst) {
             return Err(TransportError::Closed);
         }
@@ -408,11 +429,20 @@ struct Plane {
     /// it takes all the time there is, instead of refusing the connection.
     hosts_drop: Arc<AtomicBool>,
     says: Arc<Mutex<[Says; 3]>>,
+    /// Who cannot hear which epochs whom knows: the one that asks first.
+    unheard: Arc<Mutex<Vec<(usize, usize)>>>,
+    /// The replica whose answer comes when those that had enough no longer wait.
+    slow: Arc<Mutex<Option<usize>>>,
     /// How often this node has asked which epochs are known.
     questions: AtomicU64,
+    /// What happens once, after the next node has read the lease and before it is
+    /// told any epoch.
+    meanwhile: Meanwhile,
     /// What the last probe's fences brought back.
     histories: Mutex<Vec<FencedHistory>>,
 }
+
+type Meanwhile = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 impl Plane {
     fn peers(&self) -> impl Iterator<Item = usize> + '_ {
@@ -542,10 +572,22 @@ impl QuorumProbe for Plane {
     }
 
     async fn known_epochs(&self, budget: Option<Duration>, enough: Enough<'_>) -> Vec<EpochAnswer> {
+        let meanwhile = self.meanwhile.lock().unwrap().take();
+        if let Some(happens) = meanwhile {
+            happens();
+        }
         let says = *self.says.lock().unwrap();
         let is_first_of_two = self.questions.fetch_add(1, Ordering::SeqCst) % 2 == 0;
         let mut answers = Vec::new();
-        for node in std::iter::once(self.me).chain(self.peers()) {
+        let mut is_enough = false;
+        let slow = *self.slow.lock().unwrap();
+        let unheard = self.unheard.lock().unwrap().clone();
+        let mut asked: Vec<usize> = std::iter::once(self.me).chain(self.peers()).collect();
+        asked.sort_by_key(|node| slow == Some(*node));
+        for node in asked {
+            if unheard.contains(&(self.me, node)) || (is_enough && slow == Some(node)) {
+                continue;
+            }
             let Some(replica) = up(&self.replicas, node) else {
                 continue;
             };
@@ -566,11 +608,12 @@ impl QuorumProbe for Plane {
                 last_epoch: known.epoch_starts.last().map(|last| last.epoch),
                 highest,
             });
-            if enough(&answers) {
-                return answers;
-            }
+            is_enough = is_enough || enough(&answers);
         }
-        self.wait_for_the_lost(budget.unwrap_or_default()).await;
+        // Those that are up are heard all the same. As in the real probe.
+        if !is_enough {
+            self.wait_for_the_lost(budget.unwrap_or_default()).await;
+        }
         answers
     }
 
@@ -698,7 +741,14 @@ struct Cluster {
     hosts_drop: Arc<AtomicBool>,
     /// What each replica says when it is asked which epochs it knows.
     says: Arc<Mutex<[Says; 3]>>,
+    /// See [`Plane::unheard`] and [`Plane::slow`].
+    unheard: Arc<Mutex<Vec<(usize, usize)>>>,
+    slow: Arc<Mutex<Option<usize>>>,
+    /// See [`Plane::meanwhile`].
+    meanwhile: Meanwhile,
     refusals: [Arc<PromotionRefusals>; 3],
+    /// Whether each node says that metadata is behind.
+    behind: [Arc<MetadataBehind>; 3],
     led: Arc<Mutex<Vec<Led>>>,
 }
 
@@ -766,7 +816,11 @@ impl Cluster {
             releases: Vec::new(),
             hosts_drop: Arc::default(),
             says: Arc::default(),
+            unheard: Arc::default(),
+            slow: Arc::default(),
+            meanwhile: Arc::default(),
             refusals: Default::default(),
+            behind: Default::default(),
             led: Arc::default(),
         }
     }
@@ -787,7 +841,10 @@ impl Cluster {
             replicas: Arc::clone(&self.replicas),
             hosts_drop: Arc::clone(&self.hosts_drop),
             says: Arc::clone(&self.says),
+            unheard: Arc::clone(&self.unheard),
+            slow: Arc::clone(&self.slow),
             questions: AtomicU64::default(),
+            meanwhile: Arc::clone(&self.meanwhile),
             histories: Mutex::default(),
         };
         self.start_agent(node, Some(Arc::new(probe)));
@@ -795,6 +852,7 @@ impl Cluster {
 
     fn start_agent(&mut self, node: usize, probe: Option<Arc<dyn QuorumProbe>>) {
         let replica = self.open_replica(node);
+        let own_epochs = self.own_epochs(node, &replica);
         // As `data_node` has it.
         let view = replica.meta_fencing_epoch().clone();
         view.another_node_can_lead();
@@ -819,6 +877,7 @@ impl Cluster {
         .with_lease_view(view)
         .with_stand_down(stand_down)
         .with_refusal_counters(Arc::clone(&self.refusals[node]))
+        .with_own_epochs(own_epochs)
         .with_led_grant(self.led_grant_in.map(|dir| {
             let env = self.disks[node].env(SEED);
             LedGrant::in_locked(&env, std::path::Path::new(dir), self.boot)
@@ -829,6 +888,40 @@ impl Cluster {
             let _beside_it = beside_it;
             agent.run(released).await
         }));
+    }
+
+    /// What `node` holds metadata against, over its `replica`.
+    fn own_epochs(&self, node: usize, replica: &Arc<InProcessFollower>) -> OwnEpochs {
+        // As a process that starts.
+        self.behind[node].set(false);
+        OwnEpochs::new(
+            node_id(node),
+            Arc::clone(replica) as Arc<dyn CandidateLocalView>,
+            self.configured_epoch,
+            Arc::clone(&self.behind[node]),
+        )
+    }
+
+    /// Start `node` as a follower with the real watcher, which never campaigns.
+    fn start_watcher(&mut self, node: usize) {
+        let replica = self.open_replica(node);
+        let own_epochs = self.own_epochs(node, &replica);
+        let watcher = LeaseWatcher::over(
+            Arc::clone(&self.metadata) as Arc<dyn LeaseMetadata>,
+            TOPIC,
+            RANGE,
+            LeaseWatcherConfig {
+                poll_interval: self.config.poll_interval,
+                request_timeout: self.config.renew_interval,
+            },
+            Arc::new(FollowerLeasePublisher::new(replica)),
+            None,
+        )
+        .expect("a valid watcher configuration")
+        .with_own_epochs(own_epochs);
+        let (release, released) = tokio::sync::watch::channel(false);
+        self.releases.push(release);
+        self.agents[node] = Some(tokio::spawn(watcher.run(released)));
     }
 
     /// Start `node` as a follower: it adopts every epoch metadata grants, as

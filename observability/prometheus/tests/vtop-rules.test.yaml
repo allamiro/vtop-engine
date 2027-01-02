@@ -2406,6 +2406,41 @@ tests:
   - eval_time: 10m
     alertname: VtopEpochHistoryWritePending
     exp_alerts: []
+- name: 'VtopMetadataBehind: fires for a node that stopped because metadata is older'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_metadata_behind{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0 0 1x10'
+  - series: vtop_broker_metadata_behind{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x12'
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: VtopMetadataBehind
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: data-1:9611
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: Node data-1:9611 found metadata older than the replicas of range r1 (telemetry)
+        description: "Metadata has the range at a lower fencing epoch than this node, or a replica it asked, has. Until an operator names it, the node does not follow that metadata: it takes no writes of the range, gives no vote and does not ask to lead. If the leader finds it too, the range has no leader. This is a sign that metadata was put back from an older copy, and no proof. The ERROR line in the node's log has both epochs and, in named_by, the replicas with the higher one. Before you restore anything, check that this node asks the right metadata, and that no fencing_epoch in the configuration of those replicas is above metadata's. If metadata is an older copy, stop the data nodes, keep every disk, and put back the metadata that the replicas followed: the nodes go on by themselves then. If that is lost, the runbook has the last resort. It begins with a copy of every data_dir and every metadata directory. Delete nothing."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetadatabehind
+- name: 'VtopMetadataBehind: quiet for one scrape, and while metadata is not older'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_metadata_behind{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0x3 1 0x8'
+  - series: vtop_broker_metadata_behind{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x12'
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: VtopMetadataBehind
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: VtopMetadataBehind
+    exp_alerts: []
 - name: 'VtopRangeLogFailing: fires for a leader that cannot write its log and keeps its lease'
   interval: 1m
   input_series:
