@@ -65,7 +65,7 @@ connects, the leader logs that it is `missing acknowledged records`, keeps that
 follower out, and with its other follower acknowledges new records at the offsets
 of the lost ones.
 
-In later releases a leader that finds this stops, unless it knows a reason why the
+From v0.13.4 a leader that finds this stops, unless it knows a reason why the
 replica with the records could not lead. That replica can still lead as long as
 nothing was written since the leader lost them:
 
