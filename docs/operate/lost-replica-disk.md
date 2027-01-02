@@ -824,10 +824,14 @@ a verdict on the history of each replica that answered the election. A candidate
 running v0.13.4 or later needs these verdicts to use the election record.
 Raising the feature level leaves older, offset-only records unchanged.
 
-The candidate takes the lower of two offsets for each replica that answered,
-the offset it reported and the election boundary (the offset up to which the
-range is settled). This is its confirmed position, subject to
-[these exceptions](#what-is-not-covered-by-it).
+Only an answer whose history agreed with the candidate's (`Agreed`) or was
+brought into agreement (`Reconciled`) can establish a confirmed position.
+An `Unknown` verdict tells the candidate nothing about which records the
+replica held, so that answer contributes no position.
+
+For each qualifying answer, the confirmed position is the lower of the
+replica's reported offset and the election boundary (the offset up to which
+the range is settled), subject to [these exceptions](#what-is-not-covered-by-it).
 If it answered with less than it had confirmed before, and was counted because every
 replica answered, the earlier position stays, with the epoch it comes from.
 A replica that holds some records, but fewer than that, has lost some since,
