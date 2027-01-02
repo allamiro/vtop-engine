@@ -1,0 +1,365 @@
+# Proof for try/leader-missing (#727). This file and .github/scratch are not for main.
+name: scratch
+
+on:
+  push:
+    branches: [try/leader-missing]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-2-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  DEPS: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+
+jobs:
+  checks:
+    name: naming, registry, docs, patches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Naming and substantiation
+        run: |
+          bash scripts/check-naming.sh
+          bash scripts/check-egress-claims.sh
+      - name: Format registry, surface removals, threat map, action pins
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r scripts/compat/requirements.txt
+          python scripts/check-format-registry.py --base ec9661d11
+          python scripts/check-surface-deprecations.py --base ec9661d11
+          python scripts/check-threat-map.py
+          python scripts/check-action-pins.py
+      - name: The re-introduction patches still apply
+        run: |
+          set -euo pipefail
+          for patch in scripts/live-chaos/history/reintroduce/*.patch; do
+            patch -p1 --batch --forward --dry-run < "$patch" > /dev/null \
+              || { echo "::error::$patch no longer applies to this tree; refresh it"; exit 1; }
+          done
+      - name: Every piece of handling the red proof removes is there once
+        run: python .github/scratch/red_proof.py --check
+      - name: Docs
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r docs/requirements.txt
+          python scripts/check-docs-yaml.py
+          python scripts/check-config-reference.py
+          mkdocs build --strict --site-dir "$RUNNER_TEMP/site"
+
+  clippy:
+    name: fmt + clippy, and a check on the minimum version (${{ matrix.toolchain }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, 1.94.1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - if: matrix.toolchain == 'stable'
+        run: cargo fmt --all --check
+      - if: matrix.toolchain == 'stable'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # As ci.yml does it: main has a lint of its own on the older clippy.
+      - if: matrix.toolchain != 'stable'
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --workspace --all-targets --locked
+
+  test:
+    name: test ${{ matrix.package }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [vtop-broker, vtop-kafka, vtop-node, vtop-surface]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Test
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          set -o pipefail
+          cargo test -p "$PACKAGE" --locked --no-fail-fast 2>&1 \
+            | python3 scripts/ci-test-log.py --full "$RUNNER_TEMP/test.log"
+      - if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-log-${{ matrix.package }}
+          path: ${{ runner.temp }}/test.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # The commit goes to the v0.13 line as well.
+  port:
+    name: on top of v0.13.3, test ${{ matrix.package }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [vtop-broker, vtop-node]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Test
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          set -euo pipefail
+          fix="$(git rev-parse HEAD~1)"
+          git config user.name scratch
+          git config user.email scratch@example.invalid
+          git checkout -q --detach v0.13.3
+          git cherry-pick "$fix"
+          git log --oneline -2
+          git diff --stat v0.13.3
+          cargo test -p "$PACKAGE" --locked --no-fail-fast 2>&1 \
+            | python3 scripts/ci-test-log.py --full "$RUNNER_TEMP/test.log"
+      - if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-log-port-${{ matrix.package }}
+          path: ${{ runner.temp }}/test.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # The test of the lost records on the code of main. Only the line that says that
+  # another node can lead is taken out of it, which main cannot compile.
+  before:
+    name: the loss, on the code of main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: S is acknowledged over a record that was
+        run: |
+          set -euo pipefail
+          cp crates/vtop-broker/tests/started_twice.rs "$RUNNER_TEMP/new.rs"
+          git rm -rq crates && git checkout ec9661d11 -- crates Cargo.lock
+          cp "$RUNNER_TEMP/new.rs" crates/vtop-broker/tests/started_twice.rs
+          sed -i '/^            view\.another_node_can_lead();$/d' crates/vtop-broker/tests/started_twice.rs
+          # Its own tests of a call that main does not have.
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("crates/vtop-broker/tests/started_twice.rs")
+          text = path.read_text()
+          start = text.index("/// An append is on a majority between the comparison")
+          path.write_text(text[:start])
+          PY
+          git diff --stat ec9661d11 -- crates
+          cargo test -p vtop-broker --test started_twice --locked --no-run
+          code=0
+          cargo test -p vtop-broker --test started_twice --locked -- \
+            a_candidate_that_lost_acknowledged_records_stops_leading > "$RUNNER_TEMP/out" 2>&1 || code=$?
+          cat "$RUNNER_TEMP/out"
+          [[ "$code" -ne 0 ]]
+          grep -q "LOST: S was acknowledged at the offset of an acknowledged record: ProduceResponse" "$RUNNER_TEMP/out"
+
+  # The tests over real sockets and clocks, many times over on a busy machine.
+  repeat:
+    name: the new tests, 40 times (${{ matrix.package }} ${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: vtop-broker
+            target: --test started_twice
+            filter: a_candidate_that_lost a_leader_that_ an_append_before a_leader_with_an_empty what_is_missing
+          - package: vtop-node
+            target: --bin vtop-node
+            filter: gives_way_tests wedged_range::missing_records a_node_that_is_named_no_more
+          - package: vtop-broker
+            target: --lib
+            filter: missing_records
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Repeat
+        env:
+          PACKAGE: ${{ matrix.package }}
+          TARGET: ${{ matrix.target }}
+          FILTER: ${{ matrix.filter }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          cargo test -p "$PACKAGE" $TARGET --locked --no-run
+          for run in $(seq 40); do
+            # shellcheck disable=SC2086
+            cargo test -q -p "$PACKAGE" $TARGET --locked -- $FILTER > "$RUNNER_TEMP/out" 2>&1 \
+              || { echo "run $run"; cat "$RUNNER_TEMP/out"; exit 1; }
+          done
+          tail -5 "$RUNNER_TEMP/out"
+
+  red:
+    name: red without the handling (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Every test fails without its handling
+        run: python3 -u .github/scratch/red_proof.py --shard ${{ matrix.shard }}/8
+
+  # Real nodes: every scenario that promotes, cuts or repairs a replica.
+  live:
+    name: live chaos, ${{ matrix.code }} code (${{ matrix.scenarios }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { code: new, scenarios: "04 05 05b 09" }
+          - { code: new, scenarios: "12 13 14 23" }
+          - { code: new, scenarios: "29 35 38 39" }
+          - { code: new, scenarios: "27 28" }
+          - { code: new, scenarios: "41 41 41" }
+          # Without the fix nobody takes the range from the leader.
+          - { code: main, scenarios: "41" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - if: matrix.code == 'main'
+        run: git rm -rq crates && git checkout ec9661d11 -- crates Cargo.lock
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: debug-binaries
+      - name: Enable and verify unprivileged namespaces
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || \
+            echo "note: sysctl unavailable on this image; relying on the probe"
+          unshare -rm bash -c 'mount -t tmpfs -o size=1m tmpfs /mnt && echo "mount namespaces OK"'
+      - name: Install a stock Kafka client
+        run: scripts/live-chaos/install-kafka-client.sh
+      - name: Build harness binaries
+        run: |
+          cargo build -p vtop-node --bin vtop-node --locked
+          cargo build -p vtop-cli --no-default-features --bin vtopctl --locked
+      - name: Run the scenarios
+        env:
+          CODE: ${{ matrix.code }}
+          SCENARIOS: ${{ matrix.scenarios }}
+          CHAOS_PROFILE: debug
+          CHAOS_KAFKA_IMAGE: apache/kafka@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+        run: |
+          set -euo pipefail
+          export CHAOS_WORKDIR="$RUNNER_TEMP/chaos"
+          if [[ "$CODE" == main ]]; then
+            code=0
+            CHAOS_SCENARIOS="$SCENARIOS" scripts/live-chaos/run-all.sh > "$RUNNER_TEMP/out" 2>&1 || code=$?
+            cat "$RUNNER_TEMP/out"
+            [[ "$code" -ne 0 ]]
+            grep -rq "FAIL.*lacks 50 acknowledged records that .* holds, and nobody took the" "$RUNNER_TEMP/out" "$CHAOS_WORKDIR"
+          elif [[ "$SCENARIOS" == "41 41 41" ]]; then
+            for run in 1 2 3 4 5 6; do
+              CHAOS_WORKDIR="$RUNNER_TEMP/chaos/$run" CHAOS_SCENARIOS=41 scripts/live-chaos/run-all.sh
+            done
+          else
+            CHAOS_SCENARIOS="$SCENARIOS" scripts/live-chaos/run-all.sh
+          fi
+          echo "== results"
+          grep -rh "RESULT " "$CHAOS_WORKDIR" | sort -u || true
+          echo "== leaders that gave way"
+          grep -rhE "missing acknowledged records|gives no vote" "$CHAOS_WORKDIR" | cut -c1-900 | head -20 || true
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-logs-${{ matrix.code }}-${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/chaos/**/logs/
+            ${{ runner.temp }}/chaos/**/history/
+          if-no-files-found: ignore
+          retention-days: 7
